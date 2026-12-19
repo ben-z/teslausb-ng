@@ -112,7 +112,6 @@ fn specs_for(config: &Config, set: DependencySet) -> Vec<DependencySpec> {
         DependencySet::Gadget => add_gadget_specs(&mut specs),
         DependencySet::Service => add_service_specs(&mut specs),
         DependencySet::Startup => {
-            add_init_specs(&mut specs);
             add_runtime_specs(&mut specs, config);
             add_gadget_specs(&mut specs);
         }
@@ -129,7 +128,6 @@ fn specs_for(config: &Config, set: DependencySet) -> Vec<DependencySpec> {
 fn add_init_specs(specs: &mut Vec<DependencySpec>) {
     add(specs, spec("blkid", "blkid", &["--version"], None));
     add(specs, spec("df", "df", &["--version"], None));
-    add(specs, spec("truncate", "truncate", &["--version"], None));
     add(
         specs,
         spec("mkfs.xfs", "mkfs.xfs", &["-V"], Some(Version::new(4, 9, 0))),
@@ -155,7 +153,6 @@ fn add_mount_specs(specs: &mut Vec<DependencySpec>) {
 
 fn add_runtime_specs(specs: &mut Vec<DependencySpec>, config: &Config) {
     add_mount_specs(specs);
-    add(specs, spec("df", "df", &["--version"], None));
     add(specs, spec("sync", "sync", &["--version"], None));
     add(specs, spec("blkid", "blkid", &["--version"], None));
     add(specs, spec("e2fsck", "e2fsck", &["-V"], None));
@@ -458,7 +455,11 @@ mod tests {
     fn camera_dependencies_require_ext4_tools_only() {
         let config = Config::default();
         let init = specs_for(&config, DependencySet::Init);
-        assert!(init.iter().any(|item| item.command == "mkfs.ext4"));
+        let startup = specs_for(&config, DependencySet::Startup);
+        for command in ["mkfs.ext4", "mkfs.xfs", "df"] {
+            assert!(init.iter().any(|item| item.command == command));
+            assert!(!startup.iter().any(|item| item.command == command));
+        }
         let runtime = specs_for(&config, DependencySet::Runtime);
         for command in ["blkid", "e2fsck", "parted"] {
             assert!(

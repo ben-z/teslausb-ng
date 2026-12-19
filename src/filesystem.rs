@@ -12,13 +12,23 @@ use std::sync::{Arc, Mutex};
 use crate::command::CommandRunner;
 use crate::error::{Error, Result};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileMetadata {
+    pub size: u64,
+    pub modified: SystemTime,
+}
+
 pub trait FileSystem: Clone + Send + Sync + 'static {
     type Lock: std::fmt::Debug + Send;
 
     fn exists(&self, path: &Path) -> bool;
     fn is_dir(&self, path: &Path) -> bool;
     fn directory_exists(&self, path: &Path) -> Result<bool>;
-    fn require_regular_file(&self, path: &Path) -> Result<()>;
+    fn regular_file_metadata(&self, path: &Path) -> Result<Option<FileMetadata>>;
+    fn require_regular_file(&self, path: &Path) -> Result<FileMetadata> {
+        self.regular_file_metadata(path)?
+            .ok_or_else(|| Error::new(format!("file not found: {}", path.display())))
+    }
     fn require_directory(&self, path: &Path) -> Result<()>;
     fn list_dir_names(&self, path: &Path) -> Result<Vec<String>>;
     fn create_dir_all(&self, path: &Path) -> Result<()>;
@@ -80,14 +90,22 @@ impl FileSystem for RealFileSystem {
         }
     }
 
-    fn require_regular_file(&self, path: &Path) -> Result<()> {
-        if !fs::symlink_metadata(path)?.is_file() {
-            return Err(Error::new(format!(
+    fn regular_file_metadata(&self, path: &Path) -> Result<Option<FileMetadata>> {
+        match fs::symlink_metadata(path) {
+            Ok(metadata) if metadata.is_file() => Ok(Some(FileMetadata {
+                size: metadata.len(),
+                modified: metadata.modified()?,
+            })),
+            Ok(_) => Err(Error::new(format!(
                 "expected a regular file without symlinks: {}",
                 path.display()
-            )));
+            ))),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => {
+                Err(Error::from(error)
+                    .context(format!("failed to inspect file {}", path.display())))
+            }
         }
-        Ok(())
     }
 
     fn require_directory(&self, path: &Path) -> Result<()> {
@@ -529,8 +547,22 @@ impl FileSystem for MockFileSystem {
         Ok(state.dirs.contains(&path))
     }
 
-    fn require_regular_file(&self, path: &Path) -> Result<()> {
-        self.file_size(path).map(|_| ())
+    fn regular_file_metadata(&self, path: &Path) -> Result<Option<FileMetadata>> {
+        let path = normalize(path);
+        let state = self.inner.lock().unwrap();
+        if state.read_failures.contains(&path) {
+            return Err(Error::new(format!("cannot read {}", path.display())));
+        }
+        if state.dirs.contains(&path) {
+            return Err(Error::new(format!(
+                "expected a regular file: {}",
+                path.display()
+            )));
+        }
+        Ok(state.files.get(&path).map(|bytes| FileMetadata {
+            size: bytes.len() as u64,
+            modified: UNIX_EPOCH + Duration::from_secs(state.mtimes[&path]),
+        }))
     }
 
     fn require_directory(&self, path: &Path) -> Result<()> {
@@ -788,6 +820,8 @@ impl FileSystem for MockFileSystem {
             return Ok(None);
         }
         state.files.entry(path.clone()).or_default();
+        let tick = state.tick;
+        state.mtimes.entry(path.clone()).or_insert(tick);
         Ok(Some(MockFileLock {
             inner: self.inner.clone(),
             path,
@@ -1033,15 +1067,18 @@ mod tests {
         let root = temp_dir("directory-discovery");
         let missing = root.join("not-there");
         assert!(!fs.directory_exists(&missing).unwrap());
+        assert_eq!(fs.regular_file_metadata(&missing).unwrap(), None);
         assert!(fs.walk_files(&missing).is_err());
         assert!(fs.directory_exists(&root).unwrap());
         let file = root.join("file");
         std::fs::write(&file, b"data").unwrap();
         assert!(fs.directory_exists(&file).is_err());
         assert!(fs.directory_exists(&file.join("child")).is_err());
+        assert!(fs.regular_file_metadata(&file.join("child")).is_err());
         let link = root.join("link");
         std::os::unix::fs::symlink(&missing, &link).unwrap();
         assert!(fs.directory_exists(&link).is_err());
+        assert!(fs.regular_file_metadata(&link).is_err());
         assert!(fs.walk_files(&root).is_err());
         std::fs::remove_dir_all(root).unwrap();
     }

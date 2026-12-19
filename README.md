@@ -193,6 +193,8 @@ sudo teslausb doctor
 ```
 
 `doctor` checks required commands, versions, and GNU `cp` reflink support.
+`doctor --startup` limits these checks to the tools used to mount the disk,
+enable USB, and archive recordings.
 Required minimum versions are rclone 1.50.0, XFS tools 4.9.0, and GNU coreutils
 8.23.0.
 
@@ -240,7 +242,10 @@ SSID, even if Ethernet is also connected. USB recording continues and pending
 archive snapshots remain available for retry. The service checks again every
 five seconds and resumes automatically on an allowed network. Manual
 `teslausb archive` exits unsuccessfully with a pause message on a listed network.
-`status` also avoids contacting the archive on a listed network.
+`status` reports the pause without contacting the archive. In `status --json`,
+`archive.paused` is true during a Wi-Fi pause and `archive.reachable` stays
+false until a probe succeeds. While waiting, the service logs the pause only
+when it first detects a paused network or the network name changes.
 
 The policy uses `iw dev` and `iw dev <interface> link`, independently of the
 network manager. Failed or unrecognized network detection stops uploads with an
@@ -408,6 +413,9 @@ at least ten minutes before removal. Every file must have positive rclone
 confirmation, and live files must still match the archived sizes and modification
 times. Incomplete events and events containing only metadata stay on the camera
 disk.
+
+TeslaUSB checks the size and modification time of each TrackMode clip and
+Photobooth file against the uploaded snapshot before removing the local file.
 
 When enabled, RecentClips videos go into `RecentClips/YYYY-MM-DD/`; the known
 `thumb.png` and `event.json` files go into `RecentClips/metadata/`. The car

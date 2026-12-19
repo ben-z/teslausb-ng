@@ -1,7 +1,9 @@
 use crate::config::RuntimeConfig;
+use crate::coordinator::{stop_requested, wait_interruptible};
 use crate::error::{Error, Result};
 use std::fs;
 use std::path::PathBuf;
+#[cfg(test)]
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -131,11 +133,9 @@ impl ProcIdleDetector {
 
         let started = Instant::now();
         while started.elapsed() < timeout {
-            if crate::coordinator::stop_requested() {
+            wait_interruptible(self.sample_interval, stop_requested);
+            if stop_requested() {
                 return false;
-            }
-            if !self.sample_interval.is_zero() {
-                thread::sleep(self.sample_interval);
             }
 
             let pid = match self.find_process_pid() {

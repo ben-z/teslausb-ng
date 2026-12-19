@@ -6,7 +6,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use crate::command::CommandRunner;
 use crate::config::{validate_rclone_environment, validate_rclone_flags, ArchiveConfig};
 use crate::error::{Error, Result};
-use crate::filesystem::FileSystem;
+use crate::filesystem::{FileMetadata, FileSystem};
 use crate::mount::mount_snapshot;
 use crate::network::NetworkPolicy;
 use crate::snapshot::{Snapshot, SnapshotHandle, SnapshotManager};
@@ -28,56 +28,39 @@ pub fn format_size(bytes: u64) -> String {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ArchiveState {
-    Pending,
-    Connecting,
-    Archiving,
-    Completed,
-    Failed,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ArchivedFile {
     pub relative_path: PathBuf,
-    pub size: u64,
+    pub metadata: FileMetadata,
 }
 
 #[derive(Debug, Clone)]
 pub struct ArchiveResult {
     pub snapshot_id: u64,
-    pub state: ArchiveState,
     pub files_transferred: u64,
     pub bytes_transferred: u64,
-    pub completed_secs: Option<u64>,
     pub error: Option<String>,
     pub archived_files: Vec<(String, Vec<ArchivedFile>)>,
 }
 
 impl ArchiveResult {
-    pub fn new(snapshot_id: u64) -> Self {
-        Self {
-            snapshot_id,
-            state: ArchiveState::Pending,
-            files_transferred: 0,
-            bytes_transferred: 0,
-            completed_secs: None,
-            error: None,
-            archived_files: Vec::new(),
-        }
-    }
-
     pub fn success(&self) -> bool {
-        self.state == ArchiveState::Completed
+        self.error.is_none()
     }
 }
 
 #[derive(Debug, Clone)]
 pub struct CopyResult {
-    pub success: bool,
     pub files_transferred: u64,
     pub bytes_transferred: u64,
-    pub error: Option<String>,
+    pub error: Option<Error>,
     pub archived_files: Vec<ArchivedFile>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum ArchiveStatus {
+    Reachable,
+    Unreachable,
+    Paused(String),
 }
 
 #[derive(Debug, Clone)]
@@ -105,34 +88,30 @@ impl<F: FileSystem> ArchiveBackend<F> {
         }
     }
 
-    pub fn paused_network(&self) -> Result<Option<String>> {
+    pub fn status(&self) -> Result<ArchiveStatus> {
         match self {
-            Self::Rclone(backend) => backend.network.paused_network(),
-            _ => Ok(None),
-        }
-    }
-
-    pub fn is_reachable(&self) -> bool {
-        match self {
-            Self::None => true,
-            Self::Rclone(backend) => backend.is_reachable(),
+            Self::None => Ok(ArchiveStatus::Reachable),
+            Self::Rclone(backend) => backend.status(),
             #[cfg(test)]
-            Self::Mock(backend) => backend.is_reachable(),
+            Self::Mock(backend) => Ok(if backend.reachable {
+                ArchiveStatus::Reachable
+            } else {
+                ArchiveStatus::Unreachable
+            }),
         }
     }
 
-    pub fn copy_directory(&self, src: &Path, dst_name: &str) -> CopyResult {
+    pub fn copy_directory(&self, src: &Path, dst_name: &str, files: &[ArchivedFile]) -> CopyResult {
         match self {
             Self::None => CopyResult {
-                success: true,
                 files_transferred: 0,
                 bytes_transferred: 0,
                 error: None,
                 archived_files: Vec::new(),
             },
-            Self::Rclone(backend) => backend.copy_directory(src, dst_name),
+            Self::Rclone(backend) => backend.copy_directory(src, dst_name, files),
             #[cfg(test)]
-            Self::Mock(backend) => backend.copy_directory(src, dst_name),
+            Self::Mock(backend) => backend.copy_directory(src, dst_name, files),
         }
     }
 }
@@ -179,30 +158,31 @@ impl MockArchiveBackend {
         self.copied_dirs.lock().unwrap().clone()
     }
 
-    fn is_reachable(&self) -> bool {
-        self.reachable
-    }
-
-    fn copy_directory(&self, src: &Path, dst_name: &str) -> CopyResult {
+    fn copy_directory(&self, src: &Path, dst_name: &str, files: &[ArchivedFile]) -> CopyResult {
         if self.fail_dirs.contains(dst_name) {
             return CopyResult {
-                success: false,
                 files_transferred: 0,
                 bytes_transferred: 0,
-                error: Some(format!("mock failure for {dst_name}")),
+                error: Some(Error::new(format!("mock failure for {dst_name}"))),
                 archived_files: Vec::new(),
             };
         }
+        let archived_files = files
+            .iter()
+            .filter(|file| file.relative_path == Path::new("event/front.mp4"))
+            .cloned()
+            .map(|mut file| {
+                // Keep the confirmation independent of the expected size to exercise mismatches.
+                file.metadata.size = 1000;
+                file
+            })
+            .collect();
         if self.partial_fail_dirs.contains(dst_name) {
             return CopyResult {
-                success: false,
                 files_transferred: 1,
                 bytes_transferred: 1000,
-                error: Some(format!("mock timeout for {dst_name}")),
-                archived_files: vec![ArchivedFile {
-                    relative_path: PathBuf::from("event/front.mp4"),
-                    size: 1000,
-                }],
+                error: Some(Error::new(format!("mock timeout for {dst_name}"))),
+                archived_files,
             };
         }
 
@@ -212,14 +192,10 @@ impl MockArchiveBackend {
             .push((src.to_path_buf(), dst_name.to_string()));
 
         CopyResult {
-            success: true,
             files_transferred: 10,
             bytes_transferred: 1000,
             error: None,
-            archived_files: vec![ArchivedFile {
-                relative_path: PathBuf::from("event/front.mp4"),
-                size: 1000,
-            }],
+            archived_files,
         }
     }
 }
@@ -277,7 +253,7 @@ impl<F: FileSystem> RcloneBackend<F> {
         }
     }
 
-    pub fn is_reachable(&self) -> bool {
+    fn status(&self) -> Result<ArchiveStatus> {
         match CommandRunner.run_interruptible_checked(
             "rclone",
             ["lsf", &self.remote_with_colon(), "--max-depth", "1"],
@@ -285,43 +261,44 @@ impl<F: FileSystem> RcloneBackend<F> {
             self.network.check_interval(),
             &mut || self.network.ensure_allowed(),
         ) {
-            Ok(output) => output.success(),
-            Err(error) => {
-                eprintln!("archive reachability check failed: {error}");
-                false
-            }
+            Ok(output) if output.success() => Ok(ArchiveStatus::Reachable),
+            Ok(_) => Ok(ArchiveStatus::Unreachable),
+            Err(Error::UploadsPaused(ssid)) => Ok(ArchiveStatus::Paused(ssid)),
+            Err(error) => Err(error),
         }
     }
 
-    pub fn copy_directory(&self, src: &Path, dst_name: &str) -> CopyResult {
-        match self.copy_directory_inner(src, dst_name) {
+    pub fn copy_directory(&self, src: &Path, dst_name: &str, files: &[ArchivedFile]) -> CopyResult {
+        match self.copy_directory_inner(src, dst_name, files) {
             Ok(result) => result,
             Err(error) => CopyResult {
-                success: false,
                 files_transferred: 0,
                 bytes_transferred: 0,
-                error: Some(error.to_string()),
+                error: Some(error),
                 archived_files: Vec::new(),
             },
         }
     }
 
-    fn copy_directory_inner(&self, src: &Path, dst_name: &str) -> Result<CopyResult> {
+    fn copy_directory_inner(
+        &self,
+        src: &Path,
+        dst_name: &str,
+        files: &[ArchivedFile],
+    ) -> Result<CopyResult> {
         validate_rclone_flags(&self.flags)?;
         validate_rclone_environment()?;
-        let files = scan_directory(&self.fs, src)?;
         if dst_name != "RecentClips" {
-            return self.copy_batch(src, dst_name, &files, None);
+            return self.copy_batch(src, dst_name, files, None);
         }
         let mut batches = std::collections::BTreeMap::<String, Vec<ArchivedFile>>::new();
         for file in files {
             batches
                 .entry(recent_archive_directory(&file.relative_path)?)
                 .or_default()
-                .push(file);
+                .push(file.clone());
         }
         let mut result = CopyResult {
-            success: true,
             files_transferred: 0,
             bytes_transferred: 0,
             error: None,
@@ -344,12 +321,11 @@ impl<F: FileSystem> RcloneBackend<F> {
             result.bytes_transferred += batch.bytes_transferred;
             result.archived_files.extend(batch.archived_files);
             if let Some(error) = batch.error {
-                errors.push(error);
+                errors.push(error.to_string());
             }
         }
-        result.success = errors.is_empty();
         if !errors.is_empty() {
-            result.error = Some(errors.join("; "));
+            result.error = Some(Error::new(errors.join("; ")));
         }
         Ok(result)
     }
@@ -428,10 +404,9 @@ impl<F: FileSystem> RcloneBackend<F> {
             None
         };
         Ok(CopyResult {
-            success: error.is_none(),
             files_transferred: copied.len() as u64,
-            bytes_transferred: copied.iter().map(|file| file.size).sum(),
-            error,
+            bytes_transferred: copied.iter().map(|file| file.metadata.size).sum(),
+            error: error.map(Error::new),
             archived_files: select_archived_files(files, &confirmed),
         })
     }
@@ -446,7 +421,7 @@ fn scan_directory(fs: &impl FileSystem, src: &Path) -> Result<Vec<ArchivedFile>>
                     .strip_prefix(src)
                     .map_err(|_| Error::new("failed to build relative archive path"))?
                     .to_path_buf(),
-                size: fs.file_size(&file)?,
+                metadata: fs.require_regular_file(&file)?,
             })
         })
         .collect()
@@ -544,36 +519,25 @@ impl<F: FileSystem> Drop for ArchiveTempFile<F> {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-struct EventFile {
-    path: PathBuf,
-    size: u64,
-    modified: u64,
-}
-
 #[derive(Debug)]
 struct EventObservation {
-    files: Vec<EventFile>,
+    files: Vec<ArchivedFile>,
     unchanged_since: Instant,
     warned: bool,
 }
 
-fn has_video(files: &[EventFile]) -> bool {
+fn has_video(files: &[ArchivedFile]) -> bool {
     files.iter().any(|file| {
-        file.size > 0
+        file.metadata.size > 0
             && file
-                .path
+                .relative_path
                 .extension()
                 .is_some_and(|extension| extension == "mp4")
     })
 }
 
-fn fully_confirmed(event: &[EventFile], confirmed: &[ArchivedFile]) -> bool {
-    event.iter().all(|file| {
-        confirmed
-            .iter()
-            .any(|copy| copy.relative_path == file.path && copy.size == file.size)
-    })
+fn fully_confirmed(event: &[ArchivedFile], confirmed: &[ArchivedFile]) -> bool {
+    event.iter().all(|file| confirmed.contains(file))
 }
 
 #[derive(Debug, Clone)]
@@ -717,93 +681,75 @@ impl<F: FileSystem> ArchiveManager<F> {
         resumed: bool,
     ) -> Result<ArchiveResult> {
         let snapshot = handle.snapshot()?;
-        let mut result = ArchiveResult::new(snapshot.id);
-
-        result.state = ArchiveState::Connecting;
-        if !self.backend.is_reachable() {
-            result.state = ArchiveState::Failed;
-            result.error = Some("archive backend is not reachable".to_string());
-            result.completed_secs = Some(now_secs());
-            return Ok(result);
-        }
-
-        result.state = ArchiveState::Archiving;
-        let dirs = self.dirs_to_archive(mount_path)?;
-        if dirs.is_empty() {
-            result.state = ArchiveState::Completed;
-            result.completed_secs = Some(now_secs());
-            return Ok(result);
-        }
-
+        let mut files_transferred = 0;
+        let mut bytes_transferred = 0;
+        let mut archived_files = Vec::new();
         let mut errors = Vec::new();
-        for (src, dst_name) in dirs {
+        for (src, dst_name) in self.dirs_to_archive(mount_path)? {
             let expected = scan_directory(&self.fs, &src)?;
-            let copy = self.backend.copy_directory(&src, &dst_name);
-            result.files_transferred += copy.files_transferred;
-            result.bytes_transferred += copy.bytes_transferred;
-            let missing: Vec<_> = expected
-                .iter()
-                .filter(|file| !copy.archived_files.contains(file))
-                .collect();
-            if copy.success && missing.is_empty() {
-                eprintln!(
-                    "{dst_name}: transferred {} files ({})",
-                    copy.files_transferred,
-                    format_size(copy.bytes_transferred)
-                );
-            } else {
-                let error = if copy.success {
-                    format!(
-                        "{} files lack positive archive confirmation (first: {}); snapshot retained",
-                        missing.len(),
-                        missing[0].relative_path.display()
-                    )
-                } else {
-                    copy.error.ok_or_else(|| {
-                        Error::new(format!(
-                            "{dst_name}: archive backend failed without error details"
-                        ))
-                    })?
-                };
+            let copy = self.backend.copy_directory(&src, &dst_name, &expected);
+            files_transferred += copy.files_transferred;
+            bytes_transferred += copy.bytes_transferred;
+            let error = copy.error.or_else(|| {
+                let mut missing = expected
+                    .iter()
+                    .filter(|file| !copy.archived_files.contains(file));
+                let first = missing.next()?;
+                Some(Error::new(format!(
+                    "{} files lack positive archive confirmation (first: {}); snapshot retained",
+                    1 + missing.count(),
+                    first.relative_path.display()
+                )))
+            });
+            if let Some(error) = error {
+                errors.push(format!("{dst_name}: {error}"));
+                if matches!(error, Error::UploadsPaused(_)) || crate::coordinator::stop_requested()
+                {
+                    break;
+                }
                 eprintln!(
                     "warning: {dst_name}: failed after transferring {} files ({}): {error}",
                     copy.files_transferred,
                     format_size(copy.bytes_transferred)
                 );
-                errors.push(format!("{dst_name}: {error}"));
+            } else {
+                eprintln!(
+                    "{dst_name}: transferred {} files ({})",
+                    copy.files_transferred,
+                    format_size(copy.bytes_transferred)
+                );
             }
             if !resumed {
                 let cleanup_files =
-                    self.cleanup_candidates(&src, &dst_name, copy.archived_files)?;
+                    self.cleanup_candidates(expected, &dst_name, copy.archived_files)?;
                 if !cleanup_files.is_empty() {
-                    result.archived_files.push((dst_name, cleanup_files));
+                    archived_files.push((dst_name, cleanup_files));
                 }
             }
         }
 
-        result.completed_secs = Some(now_secs());
-        if errors.is_empty() {
-            result.state = ArchiveState::Completed;
-        } else {
-            result.state = ArchiveState::Failed;
-            result.error = Some(errors.join("; "));
-        }
-        Ok(result)
+        Ok(ArchiveResult {
+            snapshot_id: snapshot.id,
+            files_transferred,
+            bytes_transferred,
+            error: (!errors.is_empty()).then(|| errors.join("; ")),
+            archived_files,
+        })
     }
 
     fn cleanup_candidates(
         &self,
-        source: &Path,
+        snapshot_files: Vec<ArchivedFile>,
         directory: &str,
-        files: Vec<ArchivedFile>,
+        confirmed: Vec<ArchivedFile>,
     ) -> Result<Vec<ArchivedFile>> {
         if directory == "RecentClips" {
             return Ok(Vec::new());
         }
         if !matches!(directory, "SavedClips" | "SentryClips") {
-            return Ok(files);
+            return Ok(confirmed);
         }
-        let events = self.event_files(source)?;
+        let events = Self::event_files(snapshot_files)?;
         let mut observations = self.events.lock().unwrap();
         observations.retain(|(name, event), _| name != directory || events.contains_key(event));
         let mut eligible = std::collections::HashSet::new();
@@ -830,11 +776,11 @@ impl<F: FileSystem> ArchiveManager<F> {
                     eprintln!("warning: {directory}/{} has remained without video; preserving the event on the camera disk", event.display());
                     observation.warned = true;
                 }
-            } else if fully_confirmed(&signature, &files) {
+            } else if fully_confirmed(&signature, &confirmed) {
                 eligible.insert(event);
             }
         }
-        Ok(files
+        Ok(confirmed
             .into_iter()
             .filter(|file| {
                 file.relative_path
@@ -844,28 +790,15 @@ impl<F: FileSystem> ArchiveManager<F> {
             .collect())
     }
 
-    fn event_files(&self, source: &Path) -> Result<HashMap<PathBuf, Vec<EventFile>>> {
-        let mut events = HashMap::<PathBuf, Vec<EventFile>>::new();
-        if !self.fs.directory_exists(source)? {
-            return Ok(events);
-        }
-        for path in self.fs.walk_files(source)? {
-            let relative = path
-                .strip_prefix(source)
-                .map_err(|error| Error::new(error.to_string()))?
-                .to_path_buf();
-            let event = relative
+    fn event_files(files: Vec<ArchivedFile>) -> Result<HashMap<PathBuf, Vec<ArchivedFile>>> {
+        let mut events = HashMap::<PathBuf, Vec<ArchivedFile>>::new();
+        for file in files {
+            let event = file
+                .relative_path
                 .parent()
                 .ok_or_else(|| Error::new("event file has no parent"))?
                 .to_path_buf();
-            events.entry(event).or_default().push(EventFile {
-                path: relative,
-                size: self.fs.file_size(&path)?,
-                modified: self.fs.mtime_secs(&path)?,
-            });
-        }
-        for files in events.values_mut() {
-            files.sort();
+            events.entry(event).or_default().push(file);
         }
         Ok(events)
     }
@@ -902,8 +835,12 @@ impl<F: FileSystem> ArchiveManager<F> {
                 continue;
             };
             let base_path = cam_disk_mount.join(relative_base);
+            if !self.fs.directory_exists(&base_path)? {
+                skipped += files.len() as u64;
+                continue;
+            }
             let eligible_events = if matches!(dir_name.as_str(), "SavedClips" | "SentryClips") {
-                let live_events = self.event_files(&base_path)?;
+                let live_events = Self::event_files(scan_directory(&self.fs, &base_path)?)?;
                 let observations = self.events.lock().unwrap();
                 Some(
                     live_events
@@ -946,17 +883,14 @@ impl<F: FileSystem> ArchiveManager<F> {
                     skipped += 1;
                     continue;
                 }
-                if !self.fs.exists(&file_path) {
+                let Some(metadata) = self.fs.regular_file_metadata(&file_path)? else {
                     skipped += 1;
                     continue;
-                }
-                let size = self.fs.file_size(&file_path)?;
-                if size != archived_file.size {
+                };
+                if metadata != archived_file.metadata {
                     eprintln!(
-                        "warning: file size changed for {}; archived={}, current={}, skipping",
+                        "warning: file size or modification time changed for {}, skipping",
                         file_path.display(),
-                        archived_file.size,
-                        size
                     );
                     skipped += 1;
                     continue;
@@ -1044,23 +978,11 @@ fn select_archived_files(
     files: &[ArchivedFile],
     relative_paths: &std::collections::HashSet<PathBuf>,
 ) -> Vec<ArchivedFile> {
-    let by_path = files
+    files
         .iter()
-        .map(|file| (file.relative_path.clone(), file.clone()))
-        .collect::<std::collections::HashMap<_, _>>();
-    let mut selected = relative_paths
-        .iter()
-        .filter_map(|path| by_path.get(path).cloned())
-        .collect::<Vec<_>>();
-    selected.sort_by(|left, right| left.relative_path.cmp(&right.relative_path));
-    selected
-}
-
-fn now_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
+        .filter(|file| relative_paths.contains(&file.relative_path))
+        .cloned()
+        .collect()
 }
 
 #[cfg(test)]
@@ -1103,21 +1025,30 @@ mod tests {
             let source = PathBuf::from("/cam/TeslaCam").join(directory);
             manager.fs.create_dir_all(&source).unwrap();
             manager
-                .cleanup_candidates(&source, directory, Vec::new())
+                .cleanup_candidates(
+                    scan_directory(&manager.fs, &source).unwrap(),
+                    directory,
+                    Vec::new(),
+                )
                 .unwrap();
         }
         manager
     }
 
-    fn result_with_file(dir_name: &str, relative_path: &str, size: u64) -> ArchiveResult {
-        let mut result = ArchiveResult::new(0);
-        result.archived_files.push((
-            dir_name.to_string(),
-            vec![ArchivedFile {
-                relative_path: PathBuf::from(relative_path),
-                size,
-            }],
-        ));
+    fn archived_directories(fs: &MockFileSystem, directories: &[&str]) -> ArchiveResult {
+        let mut result = ArchiveResult {
+            snapshot_id: 0,
+            files_transferred: 0,
+            bytes_transferred: 0,
+            error: None,
+            archived_files: Vec::new(),
+        };
+        for &directory in directories {
+            let base = Path::new("/cam").join(cam_dir_for_archive_name(directory).unwrap());
+            result
+                .archived_files
+                .push((directory.into(), scan_directory(fs, &base).unwrap()));
+        }
         result
     }
 
@@ -1142,13 +1073,23 @@ mod tests {
     }
 
     #[test]
-    fn archive_result_success_tracks_completed_only() {
-        let mut result = ArchiveResult::new(1);
-        assert!(!result.success());
-        result.state = ArchiveState::Completed;
-        assert!(result.success());
-        result.state = ArchiveState::Failed;
-        assert!(!result.success());
+    fn a_failed_archive_cannot_retire_the_pending_snapshot() {
+        let fs = MockFileSystem::new();
+        fs.create_dir_all(Path::new("/mnt/TeslaCam/SavedClips"))
+            .unwrap();
+        let manager = manager_with(
+            fs.clone(),
+            ArchiveConfig::default(),
+            ArchiveBackend::Mock(MockArchiveBackend::failing(&["SavedClips"])),
+        );
+        let (snapshot, _) = manager.pending_or_new_snapshot().unwrap();
+        let handle = manager.snapshot_manager.acquire(snapshot.id).unwrap();
+        let result = manager
+            .archive_snapshot(&handle, Path::new("/mnt"), false)
+            .unwrap();
+        drop(handle);
+        assert!(manager.retire_snapshot(&result).is_err());
+        assert!(fs.exists(&snapshot.toc_path()));
     }
 
     #[test]
@@ -1311,25 +1252,22 @@ mod tests {
     #[test]
     fn copy_result_carries_success_and_error_details() {
         let ok = CopyResult {
-            success: true,
             files_transferred: 2,
             bytes_transferred: 42,
             error: None,
             archived_files: Vec::new(),
         };
-        assert!(ok.success);
+        assert!(ok.error.is_none());
         assert_eq!(ok.files_transferred, 2);
         assert_eq!(ok.bytes_transferred, 42);
 
         let failed = CopyResult {
-            success: false,
             files_transferred: 0,
             bytes_transferred: 0,
-            error: Some("connection failed".into()),
+            error: Some(Error::new("connection failed")),
             archived_files: Vec::new(),
         };
-        assert!(!failed.success);
-        assert_eq!(failed.error.as_deref(), Some("connection failed"));
+        assert_eq!(failed.error.unwrap().to_string(), "connection failed");
     }
 
     #[test]
@@ -1345,10 +1283,11 @@ mod tests {
                 Duration::from_secs(1),
                 fs.clone(),
             );
-            let result = backend.copy_directory(Path::new("/camera"), "SavedClips");
-            assert!(!result.success, "{flag}");
+            let source = Path::new("/camera");
+            let files = scan_directory(&fs, source).unwrap();
+            let result = backend.copy_directory(source, "SavedClips", &files);
             assert!(result.archived_files.is_empty(), "{flag}");
-            let error = result.error.unwrap();
+            let error = result.error.unwrap().to_string();
             assert!(
                 error.contains("RCLONE_FLAGS") && error.contains("reserved"),
                 "{flag}"
@@ -1386,40 +1325,22 @@ mod tests {
         fs.write_bytes("/clips/event/event.json", b"{}");
         fs.write_bytes("/clips/event/thumb.png", b"png");
         let manager = manager(fs.clone());
-        let files = vec![ArchivedFile {
-            relative_path: "event/event.json".into(),
-            size: 2,
-        }];
-        assert!(manager
-            .cleanup_candidates(Path::new("/clips"), "RecentClips", files.clone())
-            .unwrap()
-            .is_empty());
-        assert!(manager
-            .cleanup_candidates(Path::new("/clips"), "SavedClips", files.clone())
-            .unwrap()
-            .is_empty());
+        let markers = scan_directory(&fs, Path::new("/clips")).unwrap();
+        for directory in ["RecentClips", "SavedClips"] {
+            assert!(manager
+                .cleanup_candidates(markers.clone(), directory, markers.clone())
+                .unwrap()
+                .is_empty());
+        }
         fs.write_bytes("/clips/event/front.mp4", b"video");
+        let files = scan_directory(&fs, Path::new("/clips")).unwrap();
         assert!(manager
-            .cleanup_candidates(Path::new("/clips"), "SavedClips", files)
+            .cleanup_candidates(files.clone(), "SavedClips", markers)
             .unwrap()
             .is_empty());
-        let confirmed = vec![
-            ArchivedFile {
-                relative_path: "event/event.json".into(),
-                size: 2,
-            },
-            ArchivedFile {
-                relative_path: "event/thumb.png".into(),
-                size: 3,
-            },
-            ArchivedFile {
-                relative_path: "event/front.mp4".into(),
-                size: 5,
-            },
-        ];
         assert_eq!(
             manager
-                .cleanup_candidates(Path::new("/clips"), "SavedClips", confirmed)
+                .cleanup_candidates(files.clone(), "SavedClips", files)
                 .unwrap()
                 .len(),
             3
@@ -1433,12 +1354,9 @@ mod tests {
         fs.write_bytes("/clips/event/front.mp4", b"video");
         let mut manager = manager(fs.clone());
         manager.event_stability = Duration::from_secs(600);
-        let files = vec![ArchivedFile {
-            relative_path: "event/front.mp4".into(),
-            size: 5,
-        }];
+        let files = scan_directory(&fs, Path::new("/clips")).unwrap();
         assert!(manager
-            .cleanup_candidates(Path::new("/clips"), "SavedClips", files.clone())
+            .cleanup_candidates(files.clone(), "SavedClips", files.clone())
             .unwrap()
             .is_empty());
         manager
@@ -1450,14 +1368,15 @@ mod tests {
             .unchanged_since -= Duration::from_secs(600);
         assert_eq!(
             manager
-                .cleanup_candidates(Path::new("/clips"), "SavedClips", files.clone())
+                .cleanup_candidates(files.clone(), "SavedClips", files.clone())
                 .unwrap()
                 .len(),
             1
         );
         fs.write_bytes("/clips/event/front.mp4", b"other");
+        let files = scan_directory(&fs, Path::new("/clips")).unwrap();
         assert!(manager
-            .cleanup_candidates(Path::new("/clips"), "SavedClips", files)
+            .cleanup_candidates(files.clone(), "SavedClips", files)
             .unwrap()
             .is_empty());
     }
@@ -1467,7 +1386,7 @@ mod tests {
         let fs = MockFileSystem::new();
         fs.write_bytes("/cam/TeslaCam/SavedClips/event/front.mp4", b"video");
         let manager = manager(fs.clone());
-        let result = result_with_file("SavedClips", "event/front.mp4", 5);
+        let result = archived_directories(&fs, &["SavedClips"]);
         fs.write_bytes("/cam/TeslaCam/SavedClips/event/front.mp4", b"other");
         assert_eq!(
             manager
@@ -1488,20 +1407,13 @@ mod tests {
         fs.write_bytes("/cam/TeslaCam/RecentClips/front.mp4", b"video");
         fs.write_bytes("/cam/TeslaCam/SavedClips/event/event.json", b"{}");
         let manager = manager(fs.clone());
-        for (directory, file, size) in [
-            ("RecentClips", "front.mp4", 5),
-            ("SavedClips", "event/event.json", 2),
-        ] {
-            assert_eq!(
-                manager
-                    .delete_archived_files(
-                        &result_with_file(directory, file, size),
-                        Path::new("/cam")
-                    )
-                    .unwrap(),
-                (0, 1)
-            );
-        }
+        let result = archived_directories(&fs, &["RecentClips", "SavedClips"]);
+        assert_eq!(
+            manager
+                .delete_archived_files(&result, Path::new("/cam"))
+                .unwrap(),
+            (0, 2)
+        );
         assert!(fs.exists(Path::new("/cam/TeslaCam/RecentClips/front.mp4")));
         assert!(fs.exists(Path::new("/cam/TeslaCam/SavedClips/event/event.json")));
     }
@@ -1554,7 +1466,7 @@ mod tests {
         let files = scan_directory(&backend.fs, Path::new("/clips")).unwrap();
         let by_path = files
             .iter()
-            .map(|file| (file.relative_path.clone(), file.size))
+            .map(|file| (file.relative_path.clone(), file.metadata.size))
             .collect::<std::collections::HashMap<_, _>>();
 
         assert_eq!(files.len(), 3);
@@ -1595,27 +1507,19 @@ mod tests {
 "#;
         let records = parse_rclone_records(output).unwrap();
         let paths = rclone_paths(&records, &["Copied (", "Unchanged skipping"]);
-        let files = vec![
-            ArchivedFile {
-                relative_path: PathBuf::from("event1/front.mp4"),
-                size: 1000,
-            },
-            ArchivedFile {
-                relative_path: PathBuf::from("event1/back.mp4"),
-                size: 2000,
-            },
-            ArchivedFile {
-                relative_path: PathBuf::from("event1/left.mp4"),
-                size: 3000,
-            },
-        ];
+        let fs = MockFileSystem::new();
+        fs.create_dir_all(Path::new("/clips/event1")).unwrap();
+        fs.write_bytes("/clips/event1/front.mp4", &[0; 1000]);
+        fs.write_bytes("/clips/event1/back.mp4", &[0; 2000]);
+        fs.write_bytes("/clips/event1/left.mp4", &[0; 3000]);
+        let files = scan_directory(&fs, Path::new("/clips")).unwrap();
 
         let selected = select_archived_files(&files, &paths);
 
         assert_eq!(
             selected
                 .iter()
-                .map(|file| (&file.relative_path, file.size))
+                .map(|file| (&file.relative_path, file.metadata.size))
                 .collect::<Vec<_>>(),
             vec![
                 (&PathBuf::from("event1/back.mp4"), 2000),
@@ -1725,6 +1629,7 @@ mod tests {
             .unwrap();
         fs.write_bytes("/mnt/TeslaCam/SavedClips/event/front.mp4", &[0; 1000]);
         fs.write_bytes("/mnt/TeslaCam/SentryClips/event/front.mp4", &[0; 1000]);
+        fs.write_bytes("/mnt/TeslaCam/Photobooth/event/front.mp4", &[0; 1000]);
         let backend = MockArchiveBackend::reachable(true);
         let copied_backend = backend.clone();
         let manager = manager_with(
@@ -1742,7 +1647,7 @@ mod tests {
             .archive_snapshot(&handle, Path::new("/mnt"), false)
             .unwrap();
 
-        assert_eq!(result.state, ArchiveState::Completed);
+        assert!(result.success());
         assert_eq!(result.files_transferred, 30);
         assert_eq!(result.archived_files.len(), 3);
         let copied_names = copied_backend
@@ -1757,27 +1662,24 @@ mod tests {
     }
 
     #[test]
-    fn archive_snapshot_fails_gracefully_when_backend_unreachable() {
+    fn unreachable_backend_does_not_create_a_snapshot() {
         let fs = MockFileSystem::new();
-        fs.create_dir_all(Path::new("/mnt/TeslaCam/SavedClips"))
-            .unwrap();
         let manager = manager_with(
-            fs,
+            fs.clone(),
             ArchiveConfig::default(),
             ArchiveBackend::Mock(MockArchiveBackend::reachable(false)),
         );
-        let snapshot = manager
-            .snapshot_manager
-            .create_snapshot(&manager.plan.json().to_string())
-            .unwrap();
-        let handle = manager.snapshot_manager.acquire(snapshot.id).unwrap();
-
-        let result = manager
-            .archive_snapshot(&handle, Path::new("/mnt"), false)
-            .unwrap();
-
-        assert_eq!(result.state, ArchiveState::Failed);
-        assert!(result.error.unwrap().contains("not reachable"));
+        let mut coordinator = crate::coordinator::Coordinator::new(
+            manager,
+            None,
+            &crate::config::RuntimeConfig::default(),
+        );
+        assert!(coordinator
+            .run_once()
+            .unwrap_err()
+            .to_string()
+            .contains("not reachable"));
+        assert!(!fs.exists(Path::new("/backingfiles/snapshots/.next-id")));
     }
 
     #[test]
@@ -1803,7 +1705,7 @@ mod tests {
             .archive_snapshot(&handle, Path::new("/mnt"), false)
             .unwrap();
 
-        assert_eq!(result.state, ArchiveState::Failed);
+        assert!(!result.success());
         assert!(result.error.as_deref().unwrap().contains("SavedClips"));
         assert_eq!(result.files_transferred, 10);
         assert_eq!(result.archived_files.len(), 1);
@@ -1831,7 +1733,7 @@ mod tests {
             .archive_snapshot(&handle, Path::new("/mnt"), false)
             .unwrap();
 
-        assert_eq!(result.state, ArchiveState::Failed);
+        assert!(!result.success());
         assert_eq!(result.files_transferred, 1);
         assert_eq!(result.bytes_transferred, 1000);
         assert_eq!(result.archived_files.len(), 1);
@@ -1860,7 +1762,7 @@ mod tests {
             .archive_snapshot(&handle, Path::new("/mnt"), false)
             .unwrap();
 
-        assert_eq!(result.state, ArchiveState::Completed);
+        assert!(result.success());
         assert_eq!(result.files_transferred, 0);
         assert!(result.archived_files.is_empty());
     }
@@ -1881,7 +1783,7 @@ mod tests {
             .archive_snapshot(&handle, Path::new("/mnt"), false)
             .unwrap();
 
-        assert_eq!(result.state, ArchiveState::Completed);
+        assert!(result.success());
         assert_eq!(result.files_transferred, 0);
         assert!(result.archived_files.is_empty());
     }
@@ -1912,14 +1814,7 @@ mod tests {
             .unwrap();
         fs.write_bytes("/cam/TeslaCam/SavedClips/event/front.mp4", b"1234");
         let manager = manager(fs.clone());
-        let mut result = ArchiveResult::new(0);
-        result.archived_files.push((
-            "SavedClips".into(),
-            vec![ArchivedFile {
-                relative_path: PathBuf::from("event/front.mp4"),
-                size: 4,
-            }],
-        ));
+        let result = archived_directories(&fs, &["SavedClips"]);
 
         let (deleted, skipped) = manager
             .delete_archived_files(&result, Path::new("/cam"))
@@ -1935,14 +1830,8 @@ mod tests {
             .unwrap();
         fs.write_bytes("/cam/TeslaCam/SavedClips/event/front.mp4", b"12345");
         let manager = manager(fs.clone());
-        let mut result = ArchiveResult::new(0);
-        result.archived_files.push((
-            "SavedClips".into(),
-            vec![ArchivedFile {
-                relative_path: PathBuf::from("event/front.mp4"),
-                size: 4,
-            }],
-        ));
+        let mut result = archived_directories(&fs, &["SavedClips"]);
+        result.archived_files[0].1[0].metadata.size = 4;
 
         let (deleted, skipped) = manager
             .delete_archived_files(&result, Path::new("/cam"))
@@ -1956,8 +1845,11 @@ mod tests {
         let fs = MockFileSystem::new();
         fs.create_dir_all(Path::new("/cam/TeslaCam/SavedClips"))
             .unwrap();
-        let manager = manager(fs);
-        let result = result_with_file("SavedClips", "event/front.mp4", 4);
+        let file = Path::new("/cam/TeslaCam/SavedClips/event/front.mp4");
+        fs.write_bytes(file, b"1234");
+        let manager = manager(fs.clone());
+        let result = archived_directories(&fs, &["SavedClips"]);
+        fs.remove_file(file).unwrap();
 
         let (deleted, skipped) = manager
             .delete_archived_files(&result, Path::new("/cam"))
@@ -1973,7 +1865,7 @@ mod tests {
             .unwrap();
         fs.write_bytes("/cam/TeslaCam/SavedClips/event/front.mp4", b"1234");
         let manager = manager(fs.clone());
-        let result = result_with_file("SavedClips", "event/front.mp4", 4);
+        let result = archived_directories(&fs, &["SavedClips"]);
         fs.create_dir_all(Path::new("/cam/TeslaCam/SavedClips/new-event"))
             .unwrap();
         fs.create_dir_all(Path::new("/cam/TeslaCam/SavedClips/unrelated/empty"))
@@ -1996,7 +1888,7 @@ mod tests {
             .unwrap();
         fs.write_bytes("/cam/TeslaCam/SavedClips/event/front.mp4", b"1234");
         let manager = manager(fs.clone());
-        let result = result_with_file("SavedClips", "event/front.mp4", 4);
+        let result = archived_directories(&fs, &["SavedClips"]);
         let new_directory = Path::new("/cam/TeslaCam/SavedClips/event/new-recording");
         fs.create_dir_all(new_directory).unwrap();
 
@@ -2018,7 +1910,7 @@ mod tests {
             fs.create_dir_all(file.parent().unwrap()).unwrap();
             fs.write_bytes(file, b"1234");
             let manager = manager(fs.clone());
-            let result = result_with_file("SavedClips", "event/front.mp4", 4);
+            let result = archived_directories(&fs, &["SavedClips"]);
             let new_directory = Path::new("/cam/TeslaCam/SavedClips/event/new-recording");
             fs.create_dir_all(new_directory).unwrap();
             if missing {
@@ -2045,7 +1937,7 @@ mod tests {
             .unwrap();
         fs.write_bytes("/cam/TeslaTrackMode/lap/recordings/front.mp4", b"1234");
         let manager = manager(fs.clone());
-        let result = result_with_file("TrackMode", "lap/recordings/front.mp4", 4);
+        let result = archived_directories(&fs, &["TrackMode"]);
 
         assert_eq!(
             manager
@@ -2069,21 +1961,7 @@ mod tests {
         fs.write_bytes("/cam/TeslaCam/SavedClips/event1/front.mp4", b"1234");
         fs.write_bytes("/cam/TeslaCam/SentryClips/event2/front.mp4", b"12345");
         let manager = manager(fs.clone());
-        let mut result = ArchiveResult::new(0);
-        result.archived_files.push((
-            "SavedClips".into(),
-            vec![ArchivedFile {
-                relative_path: PathBuf::from("event1/front.mp4"),
-                size: 4,
-            }],
-        ));
-        result.archived_files.push((
-            "SentryClips".into(),
-            vec![ArchivedFile {
-                relative_path: PathBuf::from("event2/front.mp4"),
-                size: 5,
-            }],
-        ));
+        let result = archived_directories(&fs, &["SavedClips", "SentryClips"]);
 
         let (deleted, skipped) = manager
             .delete_archived_files(&result, Path::new("/cam"))
@@ -2104,21 +1982,7 @@ mod tests {
         fs.write_bytes("/cam/TeslaTrackMode/event/front.mp4", b"1234");
         fs.write_bytes("/cam/TeslaCam/Photobooth/selfie.png", b"123");
         let manager = manager(fs.clone());
-        let mut result = ArchiveResult::new(0);
-        result.archived_files.push((
-            "TrackMode".into(),
-            vec![ArchivedFile {
-                relative_path: PathBuf::from("event/front.mp4"),
-                size: 4,
-            }],
-        ));
-        result.archived_files.push((
-            "Photobooth".into(),
-            vec![ArchivedFile {
-                relative_path: PathBuf::from("selfie.png"),
-                size: 3,
-            }],
-        ));
+        let result = archived_directories(&fs, &["TrackMode", "Photobooth"]);
 
         let (deleted, skipped) = manager
             .delete_archived_files(&result, Path::new("/cam"))
@@ -2130,10 +1994,34 @@ mod tests {
     }
 
     #[test]
+    fn cleanup_preserves_same_size_replacements_in_trackmode_and_photobooth() {
+        for (directory, name) in [("TrackMode", "lap/front.mp4"), ("Photobooth", "selfie.png")] {
+            let fs = MockFileSystem::new();
+            let base = Path::new("/cam").join(cam_dir_for_archive_name(directory).unwrap());
+            let path = base.join(name);
+            fs.create_dir_all(path.parent().unwrap()).unwrap();
+            fs.write_bytes(&path, b"older");
+            let manager = manager(fs.clone());
+            let result = archived_directories(&fs, &[directory]);
+
+            fs.write_bytes(&path, b"newer");
+            assert_eq!(
+                manager
+                    .delete_archived_files(&result, Path::new("/cam"))
+                    .unwrap(),
+                (0, 1)
+            );
+            assert_eq!(fs.read_bytes(&path).unwrap(), b"newer");
+        }
+    }
+
+    #[test]
     fn delete_archived_files_ignores_unknown_archive_directory() {
         let fs = MockFileSystem::new();
-        let manager = manager(fs);
-        let result = result_with_file("UnknownDir", "event/front.mp4", 4);
+        fs.write_bytes("/cam/TeslaCam/SavedClips/event/front.mp4", b"1234");
+        let manager = manager(fs.clone());
+        let mut result = archived_directories(&fs, &["SavedClips"]);
+        result.archived_files[0].0 = "UnknownDir".into();
 
         let (deleted, skipped) = manager
             .delete_archived_files(&result, Path::new("/cam"))

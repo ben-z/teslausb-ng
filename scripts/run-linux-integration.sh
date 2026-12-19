@@ -7,7 +7,7 @@ if [ "$(uname -s)" != "Linux" ]; then
 fi
 
 missing=''
-for command in blkid blockdev cp debugfs df dumpe2fs findmnt e2fsck losetup mkfs.ext4 mkfs.xfs modprobe mount mountpoint parted rclone sha256sum stat sync truncate umount; do
+for command in blkid blockdev cp debugfs df dumpe2fs findmnt e2fsck losetup mkfs.ext4 mkfs.xfs modprobe mount mountpoint parted rclone sha256sum stat sync umount; do
     if ! command -v "$command" >/dev/null 2>&1; then
         missing="$missing $command"
     fi

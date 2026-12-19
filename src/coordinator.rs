@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
 
-use crate::archive::{format_size, ArchiveBackend, ArchiveManager};
+use crate::archive::{format_size, ArchiveBackend, ArchiveManager, ArchiveStatus};
 use crate::config::RuntimeConfig;
 use crate::error::{Error, Result};
 use crate::filesystem::FileSystem;
@@ -63,16 +63,14 @@ impl<F: FileSystem> Coordinator<F> {
     }
 
     pub fn run_once(&mut self) -> Result<bool> {
-        install_signal_handlers();
-        if let Some(ssid) = self.archive_manager.backend().paused_network()? {
-            eprintln!("uploads paused on Wi-Fi network {ssid:?}");
-            return Ok(false);
+        match self.archive_manager.backend().status()? {
+            ArchiveStatus::Reachable => Ok(self.do_archive_cycle()?.success),
+            ArchiveStatus::Paused(ssid) => {
+                eprintln!("{}", Error::UploadsPaused(ssid));
+                Ok(false)
+            }
+            ArchiveStatus::Unreachable => Err(Error::new("archive backend is not reachable")),
         }
-        if !self.archive_manager.backend().is_reachable() {
-            eprintln!("error: archive backend is not reachable");
-            return Ok(false);
-        }
-        Ok(self.do_archive_cycle()?.success)
     }
 
     pub fn run(&mut self) -> Result<()> {
@@ -85,12 +83,10 @@ impl<F: FileSystem> Coordinator<F> {
     }
 
     fn run_inner(&mut self) -> Result<()> {
-        install_signal_handlers();
-
         let mut idle_backoff = Backoff::new(self.poll_interval, self.max_idle_interval);
-        while !STOP_REQUESTED.load(Ordering::SeqCst) {
-            self.wait_for_archive(&STOP_REQUESTED)?;
-            if STOP_REQUESTED.load(Ordering::SeqCst) {
+        while !stop_requested() {
+            self.wait_for_archive()?;
+            if stop_requested() {
                 break;
             }
 
@@ -109,33 +105,41 @@ impl<F: FileSystem> Coordinator<F> {
                 idle_backoff.reset();
                 self.poll_interval
             };
-            wait_interruptible(delay, &STOP_REQUESTED);
+            wait_interruptible(delay, stop_requested);
         }
         Ok(())
     }
 
-    fn wait_for_archive(&self, stop: &AtomicBool) -> Result<()> {
+    fn wait_for_archive(&self) -> Result<()> {
         self.set_led(LedPattern::SlowBlink)?;
         let mut backoff = Backoff::new(self.poll_interval, self.max_idle_interval);
-        while !stop.load(Ordering::SeqCst) {
-            let paused_network = self.archive_manager.backend().paused_network();
-            if stop.load(Ordering::SeqCst) {
+        let mut last_pause = None;
+        while !stop_requested() {
+            let status = self.archive_manager.backend().status();
+            if stop_requested() {
                 return Ok(());
             }
-            if let Some(ssid) = paused_network? {
-                eprintln!("uploads paused on Wi-Fi network {ssid:?}");
-                wait_interruptible(self.poll_interval, stop);
-                continue;
-            }
-            if self.archive_manager.backend().is_reachable() {
-                return Ok(());
-            }
-            let delay = backoff.next();
-            eprintln!(
-                "archive backend not reachable; retrying in {}s",
-                delay.as_secs()
-            );
-            wait_interruptible(delay, stop);
+            let delay = match status? {
+                ArchiveStatus::Reachable => return Ok(()),
+                ArchiveStatus::Paused(ssid) => {
+                    if last_pause.as_ref() != Some(&ssid) {
+                        eprintln!("uploads paused on Wi-Fi network {ssid:?}");
+                        last_pause = Some(ssid);
+                        backoff.reset();
+                    }
+                    self.poll_interval
+                }
+                ArchiveStatus::Unreachable => {
+                    last_pause = None;
+                    let delay = backoff.next();
+                    eprintln!(
+                        "archive backend not reachable; retrying in {}s",
+                        delay.as_secs()
+                    );
+                    delay
+                }
+            };
+            wait_interruptible(delay, stop_requested);
         }
         Ok(())
     }
@@ -154,7 +158,7 @@ impl<F: FileSystem> Coordinator<F> {
             });
         }
         self.set_led(LedPattern::FastBlink)?;
-        if !has_pending && !self.wait_for_usb_idle() {
+        if (!has_pending && !self.wait_for_usb_idle()) || stop_requested() {
             return Ok(ArchiveCycle {
                 success: false,
                 files_transferred: 0,
@@ -162,21 +166,17 @@ impl<F: FileSystem> Coordinator<F> {
         }
 
         let result = self.archive_manager.archive_pending_or_new_snapshot()?;
-        if result.success() {
+        if let Some(error) = &result.error {
             eprintln!(
-                "archive complete: {} files transferred, {}",
+                "warning: archive finished with issues: {} files transferred, {}: {error}",
                 result.files_transferred,
                 format_size(result.bytes_transferred)
             );
         } else {
             eprintln!(
-                "warning: archive finished with issues: {} files transferred, {}: {}",
+                "archive complete: {} files transferred, {}",
                 result.files_transferred,
-                format_size(result.bytes_transferred),
-                result
-                    .error
-                    .clone()
-                    .unwrap_or_else(|| "unknown error".into())
+                format_size(result.bytes_transferred)
             );
         }
 
@@ -286,17 +286,16 @@ impl Backoff {
     }
 }
 
-fn wait_interruptible(delay: Duration, stop: &AtomicBool) {
+pub fn wait_interruptible(delay: Duration, stopped: impl Fn() -> bool) {
     let mut waited = Duration::ZERO;
-    while waited < delay && !stop.load(Ordering::SeqCst) {
+    while waited < delay && !stopped() {
         let step = Duration::from_millis(250).min(delay - waited);
         thread::sleep(step);
         waited += step;
     }
 }
 
-#[cfg(unix)]
-fn install_signal_handlers() {
+pub fn install_signal_handlers() -> Result<()> {
     use std::os::raw::c_int;
 
     const SIGINT: c_int = 2;
@@ -310,14 +309,14 @@ fn install_signal_handlers() {
         request_stop();
     }
 
-    unsafe {
-        let _ = signal(SIGINT, handle_signal);
-        let _ = signal(SIGTERM, handle_signal);
+    for signum in [SIGINT, SIGTERM] {
+        if unsafe { signal(signum, handle_signal) } == usize::MAX {
+            return Err(Error::from(std::io::Error::last_os_error())
+                .context(format!("failed to install handler for signal {signum}")));
+        }
     }
+    Ok(())
 }
-
-#[cfg(not(unix))]
-fn install_signal_handlers() {}
 
 #[cfg(test)]
 mod tests {
@@ -411,9 +410,8 @@ mod tests {
 
     #[test]
     fn wait_interruptible_returns_promptly_when_stop_is_set() {
-        let stop = AtomicBool::new(true);
         let started = std::time::Instant::now();
-        wait_interruptible(Duration::from_secs(10), &stop);
+        wait_interruptible(Duration::from_secs(10), || true);
         assert!(started.elapsed() < Duration::from_millis(50));
     }
 }

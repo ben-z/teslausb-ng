@@ -92,6 +92,13 @@ impl RecoveryRecord {
     }
 }
 
+fn has_snapshot_marker(fs: &impl FileSystem, directory: &Path) -> Result<bool> {
+    fs.require_directory(directory)?;
+    Ok(fs
+        .regular_file_metadata(&directory.join("snap.toc"))?
+        .is_some())
+}
+
 fn retained_recovery(catalog: &Path) -> Error {
     Error::new(format!(
         "snapshot recovery evidence already exists at {}; inspect retained files before archiving again",
@@ -123,10 +130,9 @@ pub(crate) fn begin_recovery(fs: &impl FileSystem, image: &Path) -> Result<Recov
     }
     fs.require_directory(snapshot)?;
     fs.require_regular_file(&snapshot.join("snap.toc"))?;
-    fs.require_regular_file(image)?;
     let mut record = RecoveryRecord {
         source: source.to_string(),
-        size: fs.file_size(image)?,
+        size: fs.require_regular_file(image)?.size,
         phase: RecoveryPhase::Pending,
     };
     record.write(fs, catalog, RecoveryPhase::Pending)?;
@@ -167,13 +173,11 @@ pub(crate) fn prepare_recovery(
         let raw = recovery.join("raw.bin");
         if !fs.exists(&raw) {
             let source = catalog.join(&record.source);
-            if !fs.exists(&source.join("snap.toc")) {
+            if !has_snapshot_marker(fs, &source)? {
                 return Err(Error::new(
                     "pending recovery has no preserved raw image or complete source snapshot",
                 ));
             }
-            fs.require_directory(&source)?;
-            fs.require_regular_file(&source.join("snap.toc"))?;
             fs.require_regular_file(&source.join("snap.bin"))?;
             fs.hard_link(&source.join("snap.bin"), &raw)?;
             fs.sync_dir(&recovery)?;
@@ -268,6 +272,15 @@ pub fn validate_camera_image(fs: &impl FileSystem, path: &Path) -> Result<()> {
 pub enum SnapshotState {
     Pending,
     Archiving,
+}
+
+impl SnapshotState {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Archiving => "archiving",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -365,7 +378,7 @@ impl<F: FileSystem> SnapshotManager<F> {
         let mut loaded = HashMap::new();
         let mut next_id = inner.next_id;
         let counter_path = self.snapshots_path.join(".next-id");
-        if self.fs.exists(&counter_path) {
+        if self.fs.regular_file_metadata(&counter_path)?.is_some() {
             let counter = self.fs.read_text(&counter_path)?;
             let counter = counter
                 .trim()
@@ -382,15 +395,12 @@ impl<F: FileSystem> SnapshotManager<F> {
                 continue;
             };
             let path = self.snapshots_path.join(&name);
-            if !self.fs.is_dir(&path) {
-                continue;
-            }
             next_id = next_id.max(
                 id.checked_add(1)
                     .ok_or_else(|| Error::new("snapshot ID space is exhausted"))?,
             );
 
-            if !self.fs.exists(&path.join("snap.toc")) {
+            if !has_snapshot_marker(&self.fs, &path)? {
                 continue;
             }
 
@@ -406,7 +416,11 @@ impl<F: FileSystem> SnapshotManager<F> {
                     externally_locked: false,
                 },
             };
-            if !self.fs.exists(&snapshot.image_path()) {
+            if self
+                .fs
+                .regular_file_metadata(&snapshot.image_path())?
+                .is_none()
+            {
                 return Err(Error::new(format!(
                     "complete snapshot {} is missing its camera image",
                     id
@@ -467,10 +481,9 @@ impl<F: FileSystem> SnapshotManager<F> {
                 continue;
             }
             let path = self.snapshots_path.join(name);
-            if !self.fs.is_dir(&path) || self.fs.exists(&path.join("snap.toc")) {
+            if has_snapshot_marker(&self.fs, &path)? {
                 continue;
             }
-            self.fs.require_directory(&path)?;
             let lock_path = path.join("snap.lock");
             if dry_run {
                 if !self.fs.is_locked(&lock_path)? {
@@ -498,8 +511,7 @@ impl<F: FileSystem> SnapshotManager<F> {
         let source_check = (|| -> Result<()> {
             self.fs.require_directory(&source)?;
             self.fs.require_regular_file(&source.join("snap.toc"))?;
-            self.fs.require_regular_file(&source.join("snap.bin"))?;
-            if self.fs.file_size(&source.join("snap.bin"))? != record.size {
+            if self.fs.require_regular_file(&source.join("snap.bin"))?.size != record.size {
                 return Err(Error::new("source image size changed"));
             }
             Ok(())
@@ -746,6 +758,38 @@ mod tests {
                 .unwrap()
                 < manager.fs.mtime_secs(&snapshot.toc_path()).unwrap()
         );
+    }
+
+    #[test]
+    fn unreadable_or_invalid_marker_prevents_snapshot_cleanup() {
+        for unreadable in [true, false] {
+            let manager = manager();
+            let snapshot = manager.create_snapshot(ARCHIVE_PLAN).unwrap();
+            let marker = snapshot.toc_path();
+            if unreadable {
+                manager.fs.fail_read(&marker);
+            } else {
+                manager.fs.remove_file(&marker).unwrap();
+                manager.fs.create_dir_all(&marker).unwrap();
+            }
+
+            for error in [
+                manager.get_snapshots().unwrap_err(),
+                manager.recover().unwrap_err(),
+                manager.clean_incomplete(false).unwrap_err(),
+                {
+                    let _lock = manager.lock_catalog().unwrap();
+                    manager.clean_incomplete_locked(false).unwrap_err()
+                },
+            ] {
+                assert!(error.to_string().contains("snap.toc"), "{error}");
+            }
+            assert!(manager.fs.exists(&marker));
+            assert_eq!(
+                manager.fs.read_bytes(snapshot.image_path()).unwrap(),
+                b"cam"
+            );
+        }
     }
 
     #[test]

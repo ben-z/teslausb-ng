@@ -49,7 +49,7 @@ impl Harness {
         fs::create_dir_all(&mutable).unwrap();
         fs::create_dir_all(&backingfiles).unwrap();
 
-        let mutable_mount = MountGuard::xfs_loop(root.join("mutable-volume.img"), &mutable, "3G");
+        let mutable_mount = MountGuard::xfs_loop(root.join("mutable-volume.img"), &mutable);
         let mut config_content = format!(
             "MUTABLE_PATH={}\nBACKINGFILES_PATH={}\nARCHIVE_SYSTEM={archive_system}\nEVENT_STABILITY_SECONDS=0\n",
             mutable.display(),
@@ -276,16 +276,10 @@ fn linux_doctor_startup_reports_real_dependency_versions() {
     assert_success(&doctor);
 
     let stdout = stdout(&doctor);
-    for expected in [
-        "Dependency",
-        "rclone",
-        "mkfs.xfs",
-        "mkfs.ext4",
-        "mount",
-        "cp",
-    ] {
+    for expected in ["Dependency", "rclone", "e2fsck", "mount", "cp", "modprobe"] {
         assert!(stdout.contains(expected), "missing {expected:?}\n{stdout}");
     }
+    assert!(!stdout.contains("mkfs."), "{stdout}");
     assert!(
         stdout.contains("supports --reflink"),
         "doctor should verify cp reflink support\n{stdout}"
@@ -1627,11 +1621,11 @@ struct MountGuard {
 }
 
 impl MountGuard {
-    fn xfs_loop(image: PathBuf, mount_point: &Path, size: &str) -> Self {
-        assert_success(&run(
-            "truncate",
-            [OsStr::new("-s"), OsStr::new(size), image.as_os_str()],
-        ));
+    fn xfs_loop(image: PathBuf, mount_point: &Path) -> Self {
+        fs::File::create_new(&image)
+            .unwrap()
+            .set_len(3 * 1024 * 1024 * 1024)
+            .unwrap();
         assert_success(&run("mkfs.xfs", [OsStr::new("-f"), image.as_os_str()]));
         fs::create_dir_all(mount_point).unwrap();
         let output = run(
@@ -1909,7 +1903,6 @@ fn require_linux_integration() {
         "sha256sum",
         "stat",
         "sync",
-        "truncate",
         "umount",
     ] {
         assert_success(&run_shell(&format!("command -v {command}")));

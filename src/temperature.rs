@@ -170,7 +170,9 @@ impl SysfsTemperatureMonitor {
         let monitor = self.clone();
         let handle = thread::spawn(move || {
             while !monitor.stop_requested.load(Ordering::SeqCst) {
-                sleep_interruptible(monitor.config.poll_interval, &monitor.stop_requested);
+                crate::coordinator::wait_interruptible(monitor.config.poll_interval, || {
+                    monitor.stop_requested.load(Ordering::SeqCst)
+                });
                 if monitor.stop_requested.load(Ordering::SeqCst) {
                     break;
                 }
@@ -234,15 +236,6 @@ fn update_threshold(
     } else if reading.millidegrees > threshold && !*triggered {
         *triggered = true;
         eprintln!("temperature {name}: {reading}");
-    }
-}
-
-fn sleep_interruptible(duration: Duration, stop_requested: &AtomicBool) {
-    let mut waited = Duration::ZERO;
-    while waited < duration && !stop_requested.load(Ordering::SeqCst) {
-        let step = Duration::from_millis(250).min(duration - waited);
-        thread::sleep(step);
-        waited += step;
     }
 }
 
