@@ -274,6 +274,15 @@ pub enum SnapshotState {
     Archiving,
 }
 
+impl SnapshotState {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Archiving => "archiving",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Snapshot {
     pub id: u64,

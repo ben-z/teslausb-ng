@@ -2,10 +2,14 @@ use std::env;
 use std::fs;
 use std::io::{self, IsTerminal, Write};
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::time::Duration;
 
-use crate::archive::{ArchiveBackend, ArchiveManager};
+use serde_json::json;
+
+use crate::archive::{ArchiveBackend, ArchiveManager, ArchiveStatus};
 use crate::command::CommandRunner;
 use crate::config::{load_config, parse_size, Config, GB};
 use crate::coordinator::Coordinator;
@@ -46,8 +50,7 @@ fn run(argv: Vec<String>) -> Result<i32> {
         "init" => cmd_init(&parsed),
         "deinit" => cmd_deinit(&parsed),
         "mount" => cmd_mount(&parsed),
-        "run" => cmd_run(&parsed),
-        "archive" => cmd_archive(&parsed),
+        "run" | "archive" => cmd_archive(&parsed),
         "status" => cmd_status(&parsed),
         "snapshots" => cmd_snapshots(&parsed),
         "clean" => cmd_clean(&parsed),
@@ -86,11 +89,6 @@ fn parse_global_args(argv: Vec<String>) -> Result<GlobalArgs> {
                 return Err(Error::new(
                     "--log-level is unsupported; archive and failure details are always logged",
                 ));
-            }
-            "--version" | "-V" | "--help" | "-h" => {
-                rest.push(arg);
-                rest.extend(iter);
-                break;
             }
             _ => {
                 rest.push(arg);
@@ -193,14 +191,13 @@ fn create_archive_manager(config: &Config) -> Result<ArchiveManager<RealFileSyst
         SnapshotManager::new(fs, config.cam_disk_path(), config.snapshots_path())?;
     snapshot_manager.recover()?;
     let backend = ArchiveBackend::from_config(&config.archive, fs);
-    let archive_manager = ArchiveManager::new(
+    Ok(ArchiveManager::new(
         fs,
         snapshot_manager,
         backend,
         config.cam_disk_path(),
         &config.archive,
-    );
-    Ok(archive_manager)
+    ))
 }
 
 fn cmd_init(args: &GlobalArgs) -> Result<i32> {
@@ -313,35 +310,29 @@ fn cmd_mount(args: &GlobalArgs) -> Result<i32> {
     Ok(0)
 }
 
-fn cmd_run(args: &GlobalArgs) -> Result<i32> {
+fn cmd_archive(args: &GlobalArgs) -> Result<i32> {
     let config = config(args)?;
     ensure_dependencies(&config, DependencySet::Runtime)?;
+    crate::coordinator::install_signal_handlers()?;
     ensure_mounted(&config)?;
     let _archive_lock = archive_lock(&config)?;
     let archive_manager = create_archive_manager(&config)?;
-    let temperature_monitor = SysfsTemperatureMonitor::default_sysfs(TemperatureConfig::default());
-    let temperature_guard = temperature_monitor.start()?;
     let mut coordinator =
         Coordinator::new(archive_manager, Some(UsbGadget::default()), &config.runtime)
-            .with_led(SysfsLedController::auto_detect()?)
             .with_idle_detector(ProcIdleDetector::default_proc(&config.runtime));
-    let run_result = coordinator.run();
+    if args.command == "archive" {
+        return Ok(if coordinator.run_once()? { 0 } else { 1 });
+    }
+
+    let temperature_monitor = SysfsTemperatureMonitor::default_sysfs(TemperatureConfig::default());
+    let temperature_guard = temperature_monitor.start()?;
+    let run_result = coordinator
+        .with_led(SysfsLedController::auto_detect()?)
+        .run();
     let temperature_result = temperature_guard.stop();
     run_result?;
     temperature_result?;
     Ok(0)
-}
-
-fn cmd_archive(args: &GlobalArgs) -> Result<i32> {
-    let config = config(args)?;
-    ensure_dependencies(&config, DependencySet::Runtime)?;
-    ensure_mounted(&config)?;
-    let _archive_lock = archive_lock(&config)?;
-    let archive_manager = create_archive_manager(&config)?;
-    let mut coordinator =
-        Coordinator::new(archive_manager, Some(UsbGadget::default()), &config.runtime)
-            .with_idle_detector(ProcIdleDetector::default_proc(&config.runtime));
-    Ok(if coordinator.run_once()? { 0 } else { 1 })
 }
 
 fn cmd_status(args: &GlobalArgs) -> Result<i32> {
@@ -354,15 +345,14 @@ fn cmd_status(args: &GlobalArgs) -> Result<i32> {
             warnings.push(error.to_string());
         }
     }
-    let archive_reachable =
-        ArchiveBackend::from_config(&config.archive, RealFileSystem).is_reachable();
+    let archive = ArchiveBackend::from_config(&config.archive, RealFileSystem).status()?;
     let snapshots = if mounted {
         SnapshotManager::new(
             RealFileSystem,
             config.cam_disk_path(),
             config.snapshots_path(),
-        )
-        .and_then(|manager| manager.get_snapshots())?
+        )?
+        .get_snapshots()?
     } else {
         Vec::new()
     };
@@ -380,21 +370,26 @@ fn cmd_status(args: &GlobalArgs) -> Result<i32> {
     };
 
     if json {
-        println!(
-            "{{\n  \"backingfiles_mounted\": {},\n  \"warnings\": [{}],\n  \"space\": {},\n  \"snapshots\": {{ \"count\": {}, \"pending\": {}, \"archiving\": {} }},\n  \"archive\": {{ \"system\": \"{}\", \"reachable\": {} }}\n}}",
-            mounted,
-            warnings
-                .iter()
-                .map(|warning| format!("\"{}\"", json_escape(warning)))
-                .collect::<Vec<_>>()
-                .join(", "),
-            space_json(space),
-            snapshots.len(),
-            pending_count,
-            snapshots.len() - pending_count,
-            json_escape(&config.archive.system),
-            archive_reachable
-        );
+        let status = json!({
+            "backingfiles_mounted": mounted,
+            "warnings": warnings,
+            "space": space.map(|space| json!({
+                "total_gb": space.total_gib(),
+                "free_gb": space.free_gib(),
+                "used_gb": space.used_gib(),
+            })),
+            "snapshots": {
+                "count": snapshots.len(),
+                "pending": pending_count,
+                "archiving": snapshots.len() - pending_count,
+            },
+            "archive": {
+                "system": config.archive.system,
+                "reachable": archive == ArchiveStatus::Reachable,
+                "paused": matches!(archive, ArchiveStatus::Paused(_)),
+            },
+        });
+        println!("{status:#}");
     } else {
         if warnings.is_empty() {
             println!("Warnings: none");
@@ -420,10 +415,10 @@ fn cmd_status(args: &GlobalArgs) -> Result<i32> {
         println!(
             "Archive: {} ({})",
             config.archive.system,
-            if archive_reachable {
-                "reachable"
-            } else {
-                "not reachable"
+            match archive {
+                ArchiveStatus::Reachable => "reachable",
+                ArchiveStatus::Unreachable => "not reachable",
+                ArchiveStatus::Paused(_) => "uploads paused on Wi-Fi",
             }
         );
     }
@@ -441,24 +436,19 @@ fn cmd_snapshots(args: &GlobalArgs) -> Result<i32> {
     )?;
     let snapshots = manager.get_snapshots()?;
     if json {
-        println!(
-            "[{}]",
-            snapshots
-                .iter()
-                .map(|snapshot| format!(
-                    "{{\"id\":{},\"state\":\"{}\",\"refs\":{},\"created_at_unix\":{},\"path\":\"{}\"}}",
-                    snapshot.id,
-                    match snapshot.state() {
-                        crate::snapshot::SnapshotState::Pending => "pending",
-                        crate::snapshot::SnapshotState::Archiving => "archiving",
-                    },
-                    snapshot.refcount,
-                    snapshot.created_secs,
-                    json_escape(&snapshot.path.display().to_string())
-                ))
-                .collect::<Vec<_>>()
-                .join(",")
-        );
+        let entries: Vec<_> = snapshots
+            .iter()
+            .map(|snapshot| {
+                json!({
+                    "id": snapshot.id,
+                    "state": snapshot.state().as_str(),
+                    "refs": snapshot.refcount,
+                    "created_at_unix": snapshot.created_secs,
+                    "path": snapshot.path.display().to_string(),
+                })
+            })
+            .collect();
+        println!("{}", serde_json::Value::Array(entries));
     } else if snapshots.is_empty() {
         println!("No snapshots");
     } else {
@@ -468,14 +458,10 @@ fn cmd_snapshots(args: &GlobalArgs) -> Result<i32> {
         );
         println!("{}", "-".repeat(80));
         for snapshot in snapshots {
-            let state = match snapshot.state() {
-                crate::snapshot::SnapshotState::Pending => "pending",
-                crate::snapshot::SnapshotState::Archiving => "archiving",
-            };
             println!(
                 "{:>6}  {:<10}  {:>4}  {:>12}  {}",
                 snapshot.id,
-                state,
+                snapshot.state().as_str(),
                 snapshot.refcount,
                 snapshot.created_secs,
                 snapshot.path.display()
@@ -573,18 +559,12 @@ fn cmd_service(args: &GlobalArgs) -> Result<i32> {
             uninstall_service(&config)?;
             Ok(0)
         }
-        "status" => {
-            let config = config(args)?;
-            ensure_dependencies(&config, DependencySet::Service)?;
-            let output = CommandRunner.run(
-                "systemctl",
-                ["status", "teslausb.service"],
-                Some(Duration::from_secs(30)),
-            )?;
-            print!("{}", output.stdout);
-            eprint!("{}", output.stderr);
-            Ok(output.code.unwrap_or(1))
-        }
+        "status" => Err(Error::from(
+            Command::new("systemctl")
+                .args(["status", "teslausb.service", "--no-pager"])
+                .exec(),
+        )
+        .context("failed to run systemctl status")),
         _ => Err(Error::new(format!("unknown service command: {}", command))),
     }
 }
@@ -879,11 +859,7 @@ fn uninstall_service(config: &Config) -> Result<()> {
         println!("Service is not installed");
         return Ok(());
     }
-    CommandRunner.check(
-        "systemctl",
-        ["stop", "teslausb.service"],
-        Some(Duration::from_secs(30)),
-    )?;
+    CommandRunner.check("systemctl", ["stop", "teslausb.service"], None)?;
     let gadget = UsbGadget::default();
     if gadget.is_initialized() {
         let _archive_lock = archive_lock(config)?;
@@ -934,22 +910,6 @@ fn confirm(prompt: &str) -> Result<bool> {
         line.trim().to_ascii_lowercase().as_str(),
         "y" | "yes"
     ))
-}
-
-fn space_json(space: Option<crate::space::SpaceInfo>) -> String {
-    match space {
-        Some(space) => format!(
-            "{{ \"total_gb\": {:.2}, \"free_gb\": {:.2}, \"used_gb\": {:.2} }}",
-            space.total_gib(),
-            space.free_gib(),
-            space.used_gib()
-        ),
-        None => "null".to_string(),
-    }
-}
-
-fn json_escape(value: &str) -> String {
-    value.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
 fn print_help() {
@@ -1067,20 +1027,6 @@ mod tests {
         let args = strings(&["--dry-run", "--jsonish"]);
         assert!(has_flag(&args, "--dry-run"));
         assert!(!has_flag(&args, "--json"));
-    }
-
-    #[test]
-    fn json_helpers_escape_strings_and_format_optional_space() {
-        assert_eq!(json_escape(r#"a"b\c"#), r#"a\"b\\c"#);
-        assert_eq!(space_json(None), "null");
-        assert_eq!(
-            space_json(Some(crate::space::SpaceInfo {
-                total_bytes: 2 * GB,
-                free_bytes: GB,
-                used_bytes: GB,
-            })),
-            r#"{ "total_gb": 2.00, "free_gb": 1.00, "used_gb": 1.00 }"#
-        );
     }
 
     #[test]

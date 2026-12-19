@@ -170,12 +170,17 @@ fn offline_init_mount_status_doctor_and_deinit() {
 
     let status = harness.run(&["--config", &config, "status", "--json"]);
     assert_success(&status);
-    let status_json = stdout(&status);
-    assert!(status_json.contains("\"backingfiles_mounted\": true"));
-    assert!(
-        status_json.contains("\"snapshots\": { \"count\": 0, \"pending\": 0, \"archiving\": 0 }")
+    let data: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
+    assert_eq!(data["backingfiles_mounted"], true);
+    assert_eq!(
+        data["snapshots"],
+        serde_json::json!({"count": 0, "pending": 0, "archiving": 0})
     );
-    assert!(status_json.contains("\"system\": \"none\""));
+    assert_eq!(
+        data["space"],
+        serde_json::json!({"free_gb": 150.0, "used_gb": 50.0, "total_gb": 200.0})
+    );
+    assert_eq!(data["archive"]["system"], "none");
 
     let doctor = harness.run(&["--config", &config, "doctor"]);
     assert_success(&doctor);
@@ -825,10 +830,17 @@ fn offline_status_before_init_warns_when_not_mounted() {
     assert!(stdout(&text_status).contains("Backingfiles not mounted"));
 
     assert_success(&status);
-    let json = stdout(&status);
-    assert!(json.contains("\"backingfiles_mounted\": false"), "{json}");
-    assert!(json.contains("Backingfiles not mounted"), "{json}");
-    assert!(json.contains("\"snapshots\": { \"count\": 0, \"pending\": 0, \"archiving\": 0 }"));
+    let data: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
+    assert_eq!(data["backingfiles_mounted"], false);
+    assert!(data["warnings"][0]
+        .as_str()
+        .unwrap()
+        .contains("Backingfiles not mounted"));
+    assert_eq!(data["space"], serde_json::Value::Null);
+    assert_eq!(
+        data["snapshots"],
+        serde_json::json!({"count": 0, "pending": 0, "archiving": 0})
+    );
 }
 
 #[test]
@@ -887,7 +899,7 @@ fn offline_archive_snapshots_and_clean_with_fake_rclone() {
     );
 
     let log = harness.command_log();
-    assert!(log.contains("rclone\tlsf\tfake:"));
+    assert_eq!(log.matches("rclone\tlsf\tfake:").count(), 1, "{log}");
     assert!(log.contains("rclone\tcopy"));
     assert!(log.contains("fake:TeslaArchive/SavedClips"));
     assert!(log.contains("fake:TeslaArchive/SentryClips"));
@@ -906,6 +918,24 @@ fn offline_paused_wifi_prevents_network_requests_and_new_snapshots() {
     fs::write(harness.state.join("iw-wlan1"), "Hotspot").unwrap();
     fs::write(harness.state.join("commands.log"), "").unwrap();
 
+    let status = harness.run(&["--config", &config, "status", "--json"]);
+    assert_success(&status);
+    assert!(status.stderr.is_empty(), "{}", describe(&status));
+    let data: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
+    assert_eq!(
+        data["archive"],
+        serde_json::json!({"system": "rclone", "reachable": false, "paused": true})
+    );
+    let text = harness.run(&["--config", &config, "status"]);
+    assert_success(&text);
+    assert!(
+        stdout(&text).contains("uploads paused"),
+        "{}",
+        describe(&text)
+    );
+    assert!(text.stderr.is_empty(), "{}", describe(&text));
+    assert!(!harness.command_log().lines().any(|line| line == "sync"));
+
     let paused = harness.run(&["--config", &config, "archive"]);
     assert!(!paused.status.success(), "{}", describe(&paused));
     assert!(stderr(&paused).contains("Hotspot"), "{}", describe(&paused));
@@ -919,6 +949,16 @@ fn offline_paused_wifi_prevents_network_requests_and_new_snapshots() {
         .exists());
 
     fs::remove_file(harness.state.join("iw-wlan1")).unwrap();
+    for reachable in [false, true] {
+        let status = harness.run_with_env(
+            &["--config", &config, "status", "--json"],
+            &[("TESLAUSB_FAKE_LSF_EXIT", if reachable { "0" } else { "1" })],
+        );
+        assert_success(&status);
+        let data: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
+        assert_eq!(data["archive"]["paused"], false);
+        assert_eq!(data["archive"]["reachable"], reachable);
+    }
     assert_success(&harness.run(&["--config", &config, "archive"]));
     assert!(harness.archive_path("SavedClips/event/front.mp4").is_file());
 }
@@ -990,6 +1030,9 @@ fn offline_wifi_detection_errors_prevent_uploads() {
         assert_success(&harness.run(&["--config", &config, "init", "--reserve", "20G"]));
         fs::write(harness.state.join(fault), "").unwrap();
         fs::write(harness.state.join("commands.log"), "").unwrap();
+        let status = harness.run(&["--config", &config, "status", "--json"]);
+        assert!(!status.status.success(), "{fault}: {}", describe(&status));
+        assert!(status.stdout.is_empty());
         let archive = harness.run(&["--config", &config, "archive"]);
         assert!(!archive.status.success(), "{fault}: {}", describe(&archive));
         assert!(!harness.command_log().contains("rclone\tlsf"));
@@ -1046,6 +1089,12 @@ fn offline_wifi_change_stops_active_copy_and_preserves_pending_upload() {
     );
     assert!(!output.status.success(), "{}", describe(&output));
     assert!(stderr(&output).contains("Hotspot"), "{}", describe(&output));
+    assert_eq!(
+        stderr(&output).matches("uploads paused").count(),
+        1,
+        "{}",
+        describe(&output)
+    );
     let snapshot = harness.backingfiles.join("snapshots/snap-000000");
     assert!(snapshot.join("snap.toc").is_file());
     assert!(harness
@@ -1234,13 +1283,17 @@ fn offline_wifi_service_resumes_without_restart_after_leaving_paused_network() {
         .stderr(fs::File::create(&stderr_path).unwrap())
         .spawn()
         .unwrap();
+    // Starting a third poll means the service has already handled two identical pauses.
     let paused = wait_until(
         || {
-            fs::read_to_string(&stderr_path)
-                .unwrap()
-                .contains("uploads paused")
+            harness
+                .command_log()
+                .lines()
+                .filter(|line| *line == "iw\tdev")
+                .count()
+                >= 3
         },
-        Duration::from_secs(10),
+        Duration::from_secs(20),
     );
     if !paused {
         terminate_child(&mut child);
@@ -1263,8 +1316,9 @@ fn offline_wifi_service_resumes_without_restart_after_leaving_paused_network() {
     output.stderr = fs::read(&stderr_path).unwrap();
     assert!(resumed, "service did not resume: {}", describe(&output));
     assert_success(&output);
-    assert!(
-        stderr(&output).contains("uploads paused"),
+    assert_eq!(
+        stderr(&output).matches("uploads paused").count(),
+        1,
         "{}",
         describe(&output)
     );
@@ -1370,6 +1424,35 @@ fn offline_pending_archive_survives_clean_and_rejects_destination_changes() {
     let retry_log = harness.command_log();
     assert!(!retry_log.contains("live-camera-fsck"));
     assert!(!retry_log.contains("mount\t-o\trw"));
+}
+
+#[test]
+fn offline_shutdown_during_usb_idle_wait_does_not_start_a_snapshot() {
+    let harness = Harness::new("rclone");
+    let config = harness.config_arg();
+    assert_success(&harness.run(&["--config", &config, "init", "--reserve", "20G"]));
+    fs::write(harness.state.join("commands.log"), "").unwrap();
+    let stderr_path = harness.state.join("archive.stderr");
+    let mut child = harness
+        .command(&["--config", &config, "archive"])
+        .stderr(fs::File::create(&stderr_path).unwrap())
+        .spawn()
+        .unwrap();
+    let waiting = wait_until(
+        || {
+            fs::read_to_string(&stderr_path)
+                .unwrap()
+                .contains("for USB writes to become idle")
+        },
+        Duration::from_secs(10),
+    );
+    terminate_child(&mut child);
+    let result = child.wait().unwrap();
+    assert!(waiting, "{}", fs::read_to_string(&stderr_path).unwrap());
+    assert_eq!(result.code(), Some(1));
+    assert!(!harness.backingfiles.join("snapshots/.next-id").exists());
+    assert!(!harness.command_log().contains("cp\t--reflink"));
+    assert!(!harness.command_log().contains("rclone\tcopy"));
 }
 
 #[test]
@@ -1575,6 +1658,14 @@ fn offline_stop_interrupts_an_active_copy_without_starting_cleanup() {
     let output = child.wait_with_output().unwrap();
     assert_success(&output);
     assert!(started.elapsed() < Duration::from_secs(3));
+    assert_eq!(
+        stderr(&output)
+            .matches("stopped by shutdown request")
+            .count(),
+        1,
+        "{}",
+        describe(&output)
+    );
     assert!(!harness.command_log().contains("live-camera-fsck"));
 }
 
@@ -1790,14 +1881,16 @@ fn offline_invalid_camera_image_blocks_mutations_and_reports_status() {
 #[test]
 fn offline_service_status_preserves_systemctl_exit_code() {
     let harness = Harness::new("none");
+    fs::write(&harness.config, "ARCHIVE_SYSTEM=invalid\n").unwrap();
     for code in ["0", "3", "4"] {
         let output = harness.run_with_env(
-            &["service", "status"],
+            &["--config", &harness.config_arg(), "service", "status"],
             &[("TESLAUSB_FAKE_SYSTEMCTL_STATUS_EXIT", code)],
         );
         assert_eq!(output.status.code(), Some(code.parse().unwrap()));
         assert!(stdout(&output).contains("teslausb.service fake active"));
     }
+    assert!(!harness.command_log().contains("--version"));
 }
 
 #[test]
@@ -2181,7 +2274,7 @@ case "$tool" in
         ;;
     rclone)
         if [ "${1:-}" = "lsf" ]; then
-            exit 0
+            exit "${TESLAUSB_FAKE_LSF_EXIT:-0}"
         fi
         if [ "${1:-}" = "copy" ]; then
             src="$2"

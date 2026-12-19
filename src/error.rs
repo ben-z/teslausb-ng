@@ -3,25 +3,27 @@ use std::fmt::{Display, Formatter};
 pub type Result<T> = std::result::Result<T, Error>;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Error {
-    message: String,
+pub enum Error {
+    Message(String),
+    UploadsPaused(String),
 }
 
 impl Error {
     pub fn new(message: impl Into<String>) -> Self {
-        Self {
-            message: message.into(),
-        }
+        Self::Message(message.into())
     }
 
     pub fn context(self, context: impl AsRef<str>) -> Self {
-        Self::new(format!("{}: {}", context.as_ref(), self.message))
+        Self::new(format!("{}: {self}", context.as_ref()))
     }
 }
 
 impl Display for Error {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.message)
+        match self {
+            Self::Message(message) => f.write_str(message),
+            Self::UploadsPaused(ssid) => write!(f, "uploads paused on Wi-Fi network {ssid:?}"),
+        }
     }
 }
 

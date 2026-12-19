@@ -20,9 +20,9 @@ impl NetworkPolicy {
         self.config.check_interval
     }
 
-    pub fn paused_network(&self) -> Result<Option<String>> {
+    pub fn ensure_allowed(&self) -> Result<()> {
         if self.config.paused_ssids.is_empty() {
-            return Ok(None);
+            return Ok(());
         }
         let devices = self.iw(&["dev"])?;
         for interface in interfaces(&devices)? {
@@ -34,18 +34,9 @@ impl NetworkPolicy {
                     .iter()
                     .find(|name| name.as_bytes() == ssid)
                 {
-                    return Ok(Some(ssid.clone()));
+                    return Err(Error::UploadsPaused(ssid.clone()));
                 }
             }
-        }
-        Ok(None)
-    }
-
-    pub fn ensure_allowed(&self) -> Result<()> {
-        if let Some(ssid) = self.paused_network()? {
-            return Err(Error::new(format!(
-                "uploads paused on Wi-Fi network {ssid:?}"
-            )));
         }
         Ok(())
     }
