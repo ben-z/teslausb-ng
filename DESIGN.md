@@ -209,14 +209,14 @@ not obtain missing saved settings from the installer's environment.
 Netplan continues to own Wi-Fi authentication and connection management. Before
 supplicant start or reload, the drop-in runs the priority command against
 Netplan's generated file. The command classifies each saved network using the
-same private paused-SSID list as archive gating and updates its priority and
-background scanning policy.
-Normal networks rank above paused networks. The command also owns per-profile
-`bgscan`: paused profiles use wpa_supplicant's `simple` module with equal short
-and long intervals and a zero signal threshold. This keeps discovery running
-at strong signal without depending on driver signal monitoring. Permitted
-profiles have no per-profile background scanner, including after reclassification.
-Scan results feed the supplicant's existing priority-based network selection.
-The native module probes the current SSID; rediscovery of other hidden SSIDs is
-not guaranteed. Credentials are preserved, and no additional network monitor or
-SSID inventory is maintained.
+same private paused-SSID list as archive gating. It ranks permitted networks
+above paused networks and removes per-profile `bgscan` settings. Directed
+background scans can return only the current hotspot on some adapters.
+
+The supplicant unit starts a scanner for its interface. Each check reads the
+current policy and uses the archiver's exact SSID matching. On a paused network,
+the scanner requests a normal `wpa_cli scan` so the supplicant can discover and
+select a preferred network. A busy supplicant defers the scan to the next check.
+An accepted request only confirms that a scan was requested. The archiver checks
+the actual link independently before sending any data. Scanner failures leave
+the supplicant, upload checks and USB recording running.

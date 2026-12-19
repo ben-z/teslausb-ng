@@ -11,6 +11,7 @@ struct Harness {
     root: PathBuf,
     unit: String,
     unit_path: PathBuf,
+    scanner: String,
     dropin_dir: PathBuf,
     config: PathBuf,
     supplicant_config: PathBuf,
@@ -35,6 +36,7 @@ impl Harness {
         let unit = format!("teslausb-wifi-test-{id}.service");
         let mut harness = Self {
             unit_path: Path::new("/run/systemd/system").join(&unit),
+            scanner: format!("teslausb-wifi-test-{id}@wlan0.service"),
             dropin_dir: Path::new("/run/systemd/system").join(format!("{unit}.d")),
             config: root.join("private.conf"),
             supplicant_config: root.join("netplan/run/netplan/wpa-wlan0.conf"),
@@ -70,14 +72,35 @@ impl Harness {
                 shell_quote(&harness.root.join("start-ready")),
             ),
         );
+        write_executable(
+            &harness.root.join("iw"),
+            r#"#!/bin/sh
+set -eu
+[ "$*" = "dev wlan0 link" ]
+printf 'Connected to aa (on wlan0)\n\tSSID: ExampleMobile\n'
+"#,
+        );
         let wpa_cli = harness.root.join("wpa_cli");
         write_executable(
             &wpa_cli,
             &format!(
-                "#!/bin/sh\nset -eu\n[ \"$#\" -eq 3 ]\n[ \"$1\" = -i ]\n[ \"$2\" = wlan0 ]\n[ \"$3\" = reconfigure ]\ncp {} {}\nprintf 'reload\\n' >> {}\n",
+                r#"#!/bin/sh
+set -eu
+if [ "$*" = "-i wlan0 scan" ]; then
+    printf 'scan\n' >> {}
+    echo OK
+    exit 0
+fi
+[ "$*" = "-i wlan0 reconfigure" ]
+cp {} {}
+printf 'reload\n' >> {}
+if [ -e {} ]; then echo FAIL; else echo OK; fi
+"#,
+                shell_quote(&harness.root.join("scans")),
                 shell_quote(&harness.supplicant_config),
                 shell_quote(&harness.root.join("reload-observed.conf")),
                 shell_quote(&harness.root.join("events")),
+                shell_quote(&harness.root.join("reject-reload")),
             ),
         );
         let legacy_reload = harness.root.join("legacy-reload");
@@ -88,43 +111,30 @@ impl Harness {
                 shell_quote(&harness.root.join("legacy-ran"))
             ),
         );
-        let dropin = fs::read_to_string(
-            Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("deploy/systemd/netplan-wpa-wlan0.service.d/50-teslausb-priorities.conf"),
-        )
-        .unwrap();
-        for fixed_path in [
-            "/usr/local/bin/teslausb",
-            "/etc/teslausb.conf",
-            "/run/netplan/wpa-wlan0.conf",
-            "/sbin/wpa_cli",
-        ] {
-            assert!(dropin.contains(fixed_path), "drop-in lacks {fixed_path}");
-        }
-        let dropin = dropin
-            .replace(
-                "ExecStartPre=/usr/local/bin/teslausb",
-                &format!(
-                    "ExecStartPre={} --config {}",
-                    env!("CARGO_BIN_EXE_teslausb"),
-                    harness.config.display()
-                ),
-            )
-            .replace(
-                "ExecReload=/usr/local/bin/teslausb",
-                &format!(
-                    "ExecReload={} --config {}",
-                    env!("CARGO_BIN_EXE_teslausb"),
-                    harness.config.display()
-                ),
-            )
-            .replace("/usr/local/bin/teslausb", env!("CARGO_BIN_EXE_teslausb"))
-            .replace("/etc/teslausb.conf", harness.config.to_str().unwrap())
+        let systemd = Path::new(env!("CARGO_MANIFEST_DIR")).join("deploy/systemd");
+        let unit = |path: &str| {
+            fs::read_to_string(systemd.join(path))
+                .unwrap()
+                .replace("/usr/local/bin/teslausb", env!("CARGO_BIN_EXE_teslausb"))
+                .replace("/etc/teslausb.conf", harness.config.to_str().unwrap())
+        };
+        let scanner =
+            unit("teslausb-wifi-scan@.service").replace("netplan-wpa-%i.service", &harness.unit);
+        let dropin = unit("netplan-wpa-wlan0.service.d/50-teslausb-priorities.conf")
+            .replace("teslausb-wifi-scan@wlan0.service", &harness.scanner)
             .replace(
                 "/run/netplan/wpa-wlan0.conf",
                 harness.supplicant_config.to_str().unwrap(),
             )
             .replace("/sbin/wpa_cli", wpa_cli.to_str().unwrap());
+        fs::write(
+            harness.scanner_path(),
+            format!(
+                "{scanner}\nEnvironment=PATH={}:/usr/bin:/bin\n",
+                harness.root.display()
+            ),
+        )
+        .unwrap();
         fs::write(
             &harness.unit_path,
             format!(
@@ -143,6 +153,10 @@ impl Harness {
         .unwrap();
         run("systemctl", &["daemon-reload"]);
         harness
+    }
+
+    fn scanner_path(&self) -> PathBuf {
+        self.unit_path.with_file_name(&self.scanner)
     }
 
     fn generate(&self) {
@@ -174,8 +188,13 @@ impl Harness {
     }
 
     fn wait_for_start(&self) {
+        self.wait_for("start-ready");
+        self.wait_for("scans");
+    }
+
+    fn wait_for(&self, file: &str) {
         let started = Instant::now();
-        while !self.root.join("start-ready").is_file() {
+        while !self.root.join(file).is_file() {
             assert!(
                 started.elapsed() < Duration::from_secs(10),
                 "{}",
@@ -188,11 +207,18 @@ impl Harness {
     fn journal(&self) -> String {
         run(
             "journalctl",
-            &["--unit", &self.unit, "--no-pager", "--lines=30"],
+            &[
+                "--unit",
+                &self.unit,
+                "--unit",
+                &self.scanner,
+                "--no-pager",
+                "--lines=30",
+            ],
         )
     }
 
-    fn assert_observed(&self, name: &str, generated: &str, paused_scan_interval: u32) {
+    fn assert_observed(&self, name: &str, generated: &str) {
         let observed = fs::read_to_string(self.root.join(name)).unwrap();
         assert_eq!(without_owned_wifi_settings(&observed), generated);
         for (ssid, priority) in [("ExampleHome", "100"), ("ExampleMobile", "0")] {
@@ -215,28 +241,10 @@ impl Harness {
                 .filter_map(|line| line.trim().strip_prefix("priority="))
                 .collect();
             assert_eq!(priorities, [priority], "{ssid}");
-            let scans: Vec<_> = blocks[0]
-                .split('}')
-                .next()
-                .unwrap()
-                .lines()
-                .filter_map(|line| line.trim().strip_prefix("bgscan="))
-                .collect();
-            if ssid == "ExampleMobile" {
-                assert_eq!(
-                    scans,
-                    [format!(
-                        "\"simple:{paused_scan_interval}:0:{paused_scan_interval}\""
-                    )],
-                    "{ssid}"
-                );
-            } else {
-                assert!(
-                    scans.is_empty(),
-                    "permitted profile retained a background scan override"
-                );
-            }
         }
+        assert!(!observed
+            .lines()
+            .any(|line| line.trim().starts_with("bgscan=")));
         assert_eq!(
             fs::metadata(&self.supplicant_config)
                 .unwrap()
@@ -249,7 +257,8 @@ impl Harness {
 
     fn clean_up(&mut self, retain_evidence: bool) -> Result<(), String> {
         if self.installed {
-            checked_run("systemctl", &["stop", &self.unit])?;
+            checked_run("systemctl", &["stop", &self.unit, &self.scanner])?;
+            fs::remove_file(self.scanner_path()).map_err(|error| error.to_string())?;
             fs::remove_file(&self.unit_path).map_err(|error| error.to_string())?;
             fs::remove_dir_all(&self.dropin_dir).map_err(|error| error.to_string())?;
             self.installed = false;
@@ -284,31 +293,51 @@ fn netplan_dropin_sets_priorities_before_start_restart_and_reload() {
     let generated = fs::read_to_string(&harness.supplicant_config).unwrap();
     harness.action("start");
     harness.wait_for_start();
-    harness.assert_observed("start-observed.conf", &generated, 60);
+    harness.assert_observed("start-observed.conf", &generated);
 
     harness.generate();
     fs::remove_file(harness.root.join("start-ready")).unwrap();
+    fs::remove_file(harness.root.join("scans")).unwrap();
     harness.action("restart");
     harness.wait_for_start();
-    harness.assert_observed("start-observed.conf", &generated, 60);
+    harness.assert_observed("start-observed.conf", &generated);
 
     harness.generate();
     harness.action("reload");
-    harness.assert_observed("reload-observed.conf", &generated, 60);
-    let config = fs::read_to_string(&harness.config).unwrap();
-    fs::write(
-        &harness.config,
-        format!("{config}WIFI_PAUSED_SCAN_INTERVAL_SECS=17\n"),
-    )
-    .unwrap();
-    harness.generate();
-    harness.action("reload");
-    harness.assert_observed("reload-observed.conf", &generated, 17);
+    harness.assert_observed("reload-observed.conf", &generated);
     assert!(!harness.root.join("legacy-ran").exists());
     assert_eq!(
         fs::read_to_string(harness.root.join("events")).unwrap(),
-        "start\nstart\nreload\nreload\n"
+        "start\nstart\nreload\n"
     );
+    harness.action("stop");
+    assert_eq!(
+        run(
+            "systemctl",
+            &[
+                "show",
+                &harness.scanner,
+                "--property=ActiveState",
+                "--value"
+            ]
+        )
+        .trim(),
+        "inactive"
+    );
+}
+
+#[test]
+#[ignore = "requires root, netplan, and a running Linux systemd manager"]
+fn netplan_reload_rejects_a_failed_reply_even_when_wpa_cli_exits_successfully() {
+    let harness = Harness::new();
+    harness.action("start");
+    harness.wait_for_start();
+    fs::write(harness.root.join("reject-reload"), "").unwrap();
+    assert!(checked_run("systemctl", &["reload", &harness.unit]).is_err());
+    assert!(harness
+        .journal()
+        .contains("supplicant rejected Wi-Fi reload"));
+    harness.action("is-active");
 }
 
 #[test]
@@ -335,6 +364,7 @@ fn netplan_dropin_refuses_to_start_without_valid_private_configuration() {
             .unwrap();
         assert!(!result.status.success(), "{result:?}");
         assert!(!harness.root.join("start-observed.conf").exists());
+        assert!(!harness.root.join("scans").exists());
         assert!(!harness.root.join("events").exists());
         let journal = harness.journal();
         assert!(journal.contains(expected_error), "{journal}");

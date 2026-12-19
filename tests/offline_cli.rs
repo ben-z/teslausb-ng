@@ -1258,6 +1258,95 @@ fn assert_sigterm_during_wifi_query(command: &str, active_copy: bool) {
 }
 
 #[test]
+fn wifi_scans_only_the_paused_interface_and_rechecks_after_a_busy_scan() {
+    let harness = Harness::new("none");
+    harness.pause_uploads_on_ssids(&["Example Mobile"]);
+    fs::write(harness.state.join("iw-wlan0"), "Example Mobile").unwrap();
+    fs::write(harness.state.join("iw-wlan1"), "Example Mobile guest").unwrap();
+    let log = harness.state.join("scanner.log");
+    let mut child = harness
+        .command(&[
+            "--config",
+            &harness.config_arg(),
+            "wifi-scan",
+            "--interface",
+            "wlan1",
+        ])
+        .env("WIFI_PAUSED_SCAN_INTERVAL_SECS", "1")
+        .stderr(fs::File::create(&log).unwrap())
+        .spawn()
+        .unwrap();
+    let wait_for =
+        |condition: &mut dyn FnMut() -> bool| wait_until(condition, Duration::from_secs(10));
+    let polls = || {
+        harness
+            .command_log()
+            .matches("iw\tdev\twlan1\tlink")
+            .count()
+    };
+    let diagnostics = || fs::read_to_string(&log).unwrap();
+
+    let allowed = wait_for(&mut || polls() >= 2) && !harness.command_log().contains("wpa_cli");
+    fs::write(harness.state.join("scan-reply"), "FAIL-BUSY").unwrap();
+    fs::write(harness.state.join("iw-wlan1"), "Example Mobile").unwrap();
+    let busy = wait_for(&mut || diagnostics().contains("supplicant busy on wlan1"));
+    fs::write(harness.state.join("scan-reply"), "OK").unwrap();
+    let scanned = wait_for(&mut || diagnostics().contains("requested Wi-Fi scan on wlan1"));
+    fs::remove_file(harness.state.join("iw-wlan1")).unwrap();
+    let before = polls();
+    let disconnected = wait_for(&mut || polls() >= before + 2);
+    terminate_child(&mut child);
+    child.wait().unwrap();
+
+    let commands = harness.command_log();
+    assert!(
+        allowed && busy && scanned && disconnected,
+        "{commands}\n{}",
+        diagnostics()
+    );
+    assert!(!diagnostics().contains("Example Mobile"));
+    assert_eq!(
+        commands.matches("wpa_cli\t-i\twlan1\tscan\n").count(),
+        2,
+        "{commands}"
+    );
+    assert_eq!(commands.matches("wpa_cli").count(), 2, "{commands}");
+    assert!(
+        !commands.contains("wlan0") && !commands.contains("rclone"),
+        "{commands}"
+    );
+}
+
+#[test]
+fn wifi_scan_rejects_supplicant_errors_even_with_a_successful_exit_code() {
+    let harness = Harness::new("none");
+    harness.pause_uploads_on_ssids(&["Example Mobile"]);
+    fs::write(harness.state.join("iw-wlan1"), "Example Mobile").unwrap();
+    for reply in ["FAIL", "", "OK\nUNEXPECTED"] {
+        fs::write(harness.state.join("scan-reply"), reply).unwrap();
+        let mut child = harness.spawn_with_env(
+            &[
+                "--config",
+                &harness.config_arg(),
+                "wifi-scan",
+                "--interface",
+                "wlan1",
+            ],
+            &[],
+        );
+        let exited = wait_until(
+            || child.try_wait().unwrap().is_some(),
+            Duration::from_secs(10),
+        );
+        terminate_child(&mut child);
+        let output = child.wait_with_output().unwrap();
+        assert!(exited, "scanner accepted {reply:?}");
+        assert!(!output.status.success(), "{}", describe(&output));
+        assert!(stderr(&output).contains("supplicant rejected Wi-Fi scan on wlan1"));
+    }
+}
+
+#[test]
 fn offline_wifi_service_resumes_without_restart_after_leaving_paused_network() {
     let harness = Harness::new("rclone");
     let config = harness.config_arg();
@@ -1316,6 +1405,7 @@ fn offline_wifi_service_resumes_without_restart_after_leaving_paused_network() {
     output.stderr = fs::read(&stderr_path).unwrap();
     assert!(resumed, "service did not resume: {}", describe(&output));
     assert_success(&output);
+    assert!(!harness.command_log().contains("wpa_cli"));
     assert_eq!(
         stderr(&output).matches("uploads paused").count(),
         1,
@@ -2019,6 +2109,11 @@ last_arg() {
 }
 
 case "$tool" in
+    wpa_cli)
+        [ "$*" = "-i wlan1 scan" ]
+        cat "$state/scan-reply"
+        exit 0
+        ;;
     iw)
         if [ "${1:-}" = "--version" ]; then
             printf 'iw version 6.9\n'
@@ -2341,6 +2436,7 @@ exit 127
 "#;
 
     for tool in [
+        "wpa_cli",
         "iw",
         "blkid",
         "blockdev",

@@ -592,7 +592,7 @@ BACKINGFILES_PATH=/mnt/backing
     }
 
     #[test]
-    fn paused_wifi_scan_interval_requires_positive_supplicant_seconds() {
+    fn paused_wifi_scan_interval_requires_positive_whole_seconds() {
         assert_eq!(
             NetworkConfig::default().wifi_paused_scan_interval,
             Duration::from_secs(60)

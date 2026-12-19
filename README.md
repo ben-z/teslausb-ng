@@ -300,45 +300,41 @@ network `WIFI_DEFAULT_PRIORITY`. The normal priority must be greater than the
 paused priority. The shared deployment file owns the appliance's numeric policy;
 the SSID list stays in the private file, so no second network list is needed.
 
-Paused profiles also use wpa_supplicant's built-in `simple` background scanner.
-It keeps looking for permitted networks even while the paused hotspot has a
-strong signal. Set `WIFI_PAUSED_SCAN_INTERVAL_SECS` to change the interval in
-positive whole seconds. Once a higher-priority permitted network is discovered,
-the supplicant selects it and the archiver resumes automatically.
+The Wi-Fi scan service checks its interface with `iw` every 60 seconds. While
+connected to a paused network, it asks wpa_supplicant to scan for other
+networks, even when the hotspot signal is strong. The supplicant chooses
+among saved networks. Uploads resume when the connection permits them and
+the archive is reachable. Set `WIFI_PAUSED_SCAN_INTERVAL_SECS` to change the
+interval in positive whole seconds.
 
-This requires a wpa_supplicant build with the `simple` background-scan module.
-Discovery covers permitted networks that broadcast their SSID; the scanner's
-directed probes use the current SSID, including a hidden paused hotspot.
-Returning hidden permitted networks are not reliably discovered by this module.
-The command owns per-profile `priority` and `bgscan` values, removing background
-scanning from profiles that are no longer paused. Other settings are preserved.
-
-For an installation whose Wi-Fi interface is `wlan0`, install the tracked systemd
-drop-in after updating the binary and installing the combined configuration:
+Install `iw` and `wpasupplicant`, update the binary, and install the combined
+`/etc/teslausb.conf` before adding the drop-in. The supplicant requires that file
+at startup. For an active Netplan interface named `wlan0`, install both units
+and apply the settings. Reloading Wi-Fi can briefly interrupt SSH.
 
 ```bash
+sudo install -D -m 0644 deploy/systemd/teslausb-wifi-scan@.service \
+  /etc/systemd/system/teslausb-wifi-scan@.service
 sudo install -D -m 0644 \
   deploy/systemd/netplan-wpa-wlan0.service.d/50-teslausb-priorities.conf \
   /etc/systemd/system/netplan-wpa-wlan0.service.d/50-teslausb-priorities.conf
 sudo systemctl daemon-reload
-sudo netplan apply
-sudo systemctl restart teslausb
+sudo systemctl reload netplan-wpa-wlan0
+sudo systemctl restart teslausb-wifi-scan@wlan0.service
 ```
 
-Applying Wi-Fi settings can briefly disconnect SSH. The drop-in applies priorities
-before the supplicant starts and before `systemctl reload netplan-wpa-wlan0`
-reconfigures it. Netplan application and system restarts regenerate the network
-file and run the same hook. The command preserves authentication settings and
-writes the file privately; it does not print network names or passwords.
-Preferences affect the supplicant's network selection; they do not introduce a
-separate roaming service. Adapt the unit name and supplicant path together when
-using an interface other than `wlan0`.
+The drop-in starts the scanner with the supplicant and applies priorities before
+each start and reload. It removes per-profile `bgscan` settings and preserves
+authentication settings. The scanner reads the policy again on each check.
+Restart the archiver after changing its upload policy. For a different interface,
+replace `wlan0` in the drop-in directory, its contents and the commands above.
 
 To inspect the effective settings without displaying passwords:
 
 ```bash
 sudo wpa_cli -i wlan0 list_networks
 sudo wpa_cli -i wlan0 get_network NETWORK_ID priority
+sudo systemctl status teslausb-wifi-scan@wlan0.service
 ```
 
 ## Initialize
@@ -461,6 +457,7 @@ Run device commands as root.
 | `teslausb service install/uninstall/status` | Manage the systemd service |
 | `teslausb config install --base PATH --private PATH --output PATH` | Install shared settings with private device values |
 | `teslausb wifi-priorities --supplicant-config PATH` | Apply saved network priorities before supplicant start or reload |
+| `teslausb wifi-scan --interface NAME` | Periodically request a Wi-Fi scan when this interface is on a paused network |
 | `teslausb doctor [--startup]` | Check external dependencies |
 
 ## Troubleshooting

@@ -282,10 +282,7 @@ network={
     let updated = fs::read_to_string(&fixture.supplicant).unwrap();
     let expected = original
         .replace("    priority=-50\n", "    priority=100\n")
-        .replace(
-            "    priority=999\n",
-            "    priority=0\n    bgscan=\"simple:60:0:60\"\n",
-        );
+        .replace("    priority=999\n", "    priority=0\n");
     // The third profile has no earlier priority and uses the normal preference.
     let last_close = expected.rfind("}\n").unwrap();
     let expected = format!(
@@ -318,7 +315,7 @@ network={
 }
 
 #[test]
-fn paused_wifi_scans_use_the_configured_interval_and_follow_reclassification() {
+fn reclassification_removes_old_background_scans_and_preserves_other_settings() {
     let fixture = Fixture::new();
     let config = "ARCHIVE_SYSTEM=none\nARCHIVE_PAUSED_SSIDS='[\"Example Mobile\"]'\nWIFI_DEFAULT_PRIORITY=100\nWIFI_PAUSED_PRIORITY=0\nWIFI_PAUSED_SCAN_INTERVAL_SECS=17\n";
     write_private(&fixture.private, config);
@@ -334,7 +331,7 @@ network={
     ssid=P"Example Mobile"
     psk="fictional-mobile-password"
     scan_ssid=1
-    bgscan="simple:45:-40:900"
+    bgscan="simple:60:0:60"
     priority=999
 }
 "#;
@@ -345,10 +342,7 @@ network={
         profile_settings(&updated, "Example Trusted"),
         ["priority=100"]
     );
-    assert_eq!(
-        profile_settings(&updated, "Example Mobile"),
-        ["priority=0", "bgscan=\"simple:17:0:17\""]
-    );
+    assert_eq!(profile_settings(&updated, "Example Mobile"), ["priority=0"]);
     assert_eq!(
         without_owned_wifi_settings(&updated),
         without_owned_wifi_settings(original)
@@ -366,7 +360,7 @@ network={
     let reclassified = fs::read_to_string(&fixture.supplicant).unwrap();
     assert_eq!(
         profile_settings(&reclassified, "Example Trusted"),
-        ["priority=0", "bgscan=\"simple:17:0:17\""]
+        ["priority=0"]
     );
     assert_eq!(
         profile_settings(&reclassified, "Example Mobile"),
@@ -545,6 +539,10 @@ fn missing_explicit_paths_fail_before_any_external_command() {
             "--private",
             path(&fixture.private),
         ],
+        vec!["--config", path(&fixture.base), "wifi-scan"],
+        vec!["wifi-scan", "--interface"],
+        vec!["wifi-scan", "--interface", ""],
+        vec!["wifi-scan", "--interface", "bad name"],
         vec!["--config", path(&fixture.base), "wifi-priorities"],
         vec![
             "--config",

@@ -26,16 +26,44 @@ impl NetworkPolicy {
         }
         let devices = self.iw(&["dev"])?;
         for interface in interfaces(&devices)? {
-            let link = self.iw(&["dev", interface, "link"])?;
-            if let Some(ssid) = connected_ssid(&link)? {
-                if let Some(ssid) = self
-                    .config
-                    .paused_ssids
-                    .iter()
-                    .find(|name| name.as_bytes() == ssid)
-                {
-                    return Err(Error::UploadsPaused(ssid.clone()));
-                }
+            if let Some(ssid) = self.paused_ssid(interface)? {
+                return Err(Error::UploadsPaused(ssid.to_owned()));
+            }
+        }
+        Ok(())
+    }
+
+    fn paused_ssid(&self, interface: &str) -> Result<Option<&str>> {
+        let link = self.iw(&["dev", interface, "link"])?;
+        let Some(ssid) = connected_ssid(&link)? else {
+            return Ok(None);
+        };
+        Ok(self
+            .config
+            .paused_ssids
+            .iter()
+            .map(String::as_str)
+            .find(|name| name.as_bytes() == ssid))
+    }
+
+    pub fn scan_if_paused(&self, interface: &str) -> Result<()> {
+        if self.config.paused_ssids.is_empty() || self.paused_ssid(interface)?.is_none() {
+            return Ok(());
+        }
+
+        // A normal supplicant scan includes wildcard probes and runs network selection.
+        let reply = CommandRunner.check(
+            "wpa_cli",
+            ["-i", interface, "scan"],
+            Some(self.config.check_timeout),
+        )?;
+        match reply.stdout.trim() {
+            "OK" => eprintln!("requested Wi-Fi scan on {interface}"),
+            "FAIL-BUSY" => eprintln!("supplicant busy on {interface}, deferred Wi-Fi scan"),
+            _ => {
+                return Err(Error::new(format!(
+                    "supplicant rejected Wi-Fi scan on {interface}"
+                )))
             }
         }
         Ok(())
