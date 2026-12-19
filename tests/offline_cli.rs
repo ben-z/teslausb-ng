@@ -160,7 +160,9 @@ fn offline_init_mount_status_doctor_and_deinit() {
     let config = harness.config_arg();
 
     assert_success(&harness.run(&["--config", &config, "init", "--reserve", "20G"]));
-    assert!(harness.mutable.join("backingfiles.img").is_file());
+    let backing = fs::metadata(harness.mutable.join("backingfiles.img")).unwrap();
+    assert!(backing.is_file());
+    assert_eq!(backing.len(), 130 * 1024 * 1024 * 1024);
     assert!(harness.backingfiles.join("cam_disk.bin").is_file());
     assert!(harness.backingfiles.join("snapshots").is_dir());
 
@@ -188,8 +190,7 @@ fn offline_init_mount_status_doctor_and_deinit() {
     let log = harness.command_log();
     for expected in [
         "df\t-Pk",
-        "truncate\t-s",
-        "mkfs.xfs\t-f",
+        "mkfs.xfs\t-m\treflink=1",
         "parted\t-s",
         "losetup\t--find\t--show\t--offset",
         "mkfs.ext4\t-F\t-b\t4096\t-I\t256\t-m\t0",
@@ -661,6 +662,71 @@ fn offline_init_never_reformats_existing_camera() {
         before,
         fs::read(harness.backingfiles.join("cam_disk.bin")).unwrap()
     );
+}
+
+#[test]
+fn offline_init_refuses_a_mounted_camera_after_mutable_path_changes() {
+    let harness = Harness::new("none");
+    let config = harness.config_arg();
+    let init = ["--config", &config, "init", "--reserve", "20G"];
+    assert_success(&harness.run(&init));
+    let camera = harness.backingfiles.join("cam_disk.bin");
+    fs::write(&camera, b"saved recordings").unwrap();
+    let other = harness.root.join("new-mutable");
+    let settings = fs::read_to_string(&harness.config).unwrap();
+    fs::write(
+        &harness.config,
+        settings.replace(harness.mutable.to_str().unwrap(), other.to_str().unwrap()),
+    )
+    .unwrap();
+    fs::write(harness.state.join("commands.log"), "").unwrap();
+
+    let output = harness.run(&init);
+    assert!(!output.status.success(), "{}", describe(&output));
+    assert!(
+        stderr(&output).contains("already mounted"),
+        "{}",
+        describe(&output)
+    );
+    assert!(!other.join("backingfiles.img").exists());
+    assert_eq!(fs::read(&camera).unwrap(), b"saved recordings");
+    let log = harness.command_log();
+    assert!(!log.contains("mkfs.xfs\t-m"), "{log}");
+    assert!(!log.contains("parted\t-s"), "{log}");
+    assert!(!log.contains("mount\t-o"), "{log}");
+}
+
+#[test]
+fn offline_init_refuses_existing_camera_files_and_dangling_backing_links() {
+    let harness = Harness::new("none");
+    let config = harness.config_arg();
+    let init = ["--config", &config, "init", "--reserve", "20G"];
+    let backing = harness.mutable.join("backingfiles.img");
+    let target = harness.root.join("unrelated");
+    std::os::unix::fs::symlink(&target, &backing).unwrap();
+    let output = harness.run(&init);
+    assert!(!output.status.success(), "{}", describe(&output));
+    assert!(
+        stderr(&output).contains("backingfiles.img"),
+        "{}",
+        describe(&output)
+    );
+    assert!(backing.is_symlink());
+    assert!(!target.exists());
+    assert!(!harness.command_log().contains("mkfs.xfs\t-m"));
+
+    fs::remove_file(backing).unwrap();
+    let camera = harness.backingfiles.join("cam_disk.bin");
+    fs::write(&camera, b"saved recordings").unwrap();
+    let output = harness.run(&init);
+    assert!(!output.status.success(), "{}", describe(&output));
+    assert!(
+        stderr(&output).contains("cam_disk.bin"),
+        "{}",
+        describe(&output)
+    );
+    assert_eq!(fs::read(&camera).unwrap(), b"saved recordings");
+    assert!(!harness.command_log().contains("parted\t-s"));
 }
 
 #[test]
@@ -1911,7 +1977,7 @@ case "$tool" in
             exit 0
         fi
         ;;
-    cp|df|stat|sync|truncate)
+    cp|df|stat|sync)
         if [ "${1:-}" = "--version" ] || [ "${1:-}" = "-V" ]; then
             printf '%s (GNU coreutils) %s\n' "$tool" "${TESLAUSB_FAKE_COREUTILS_VERSION:-9.1.0}"
             exit 0
@@ -1959,7 +2025,11 @@ case "$tool" in
         exit 0
         ;;
     parted)
-        if [ "$(last_arg "$@")" = print ]; then
+        if [ "${3:-}" = mklabel ]; then
+            # Keep the simulated camera small for byte-for-byte snapshot comparisons.
+            test -s "$2"
+            dd if=/dev/zero of="$2" bs=512 count=8
+        elif [ "$(last_arg "$@")" = print ]; then
             image=''
             for arg in "$@"; do
                 if [ -f "$arg" ]; then image="$arg"; fi
@@ -2007,16 +2077,6 @@ case "$tool" in
         mount_path="${2:-/}"
         printf 'Filesystem 1024-blocks Used Available Capacity Mounted on\n'
         printf 'fakefs 209715200 52428800 157286400 25%% %s\n' "$mount_path"
-        exit 0
-        ;;
-    truncate)
-        if [ "${1:-}" = "-s" ]; then
-            path="$3"
-        else
-            path=$(last_arg "$@")
-        fi
-        mkdir -p "$(dirname "$path")"
-        dd if=/dev/zero of="$path" bs=512 count=8
         exit 0
         ;;
     losetup)
@@ -2206,7 +2266,6 @@ exit 127
         "stat",
         "sync",
         "systemctl",
-        "truncate",
         "umount",
     ] {
         let path = bin.join(tool);

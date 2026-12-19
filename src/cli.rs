@@ -207,7 +207,7 @@ fn cmd_init(args: &GlobalArgs) -> Result<i32> {
     let config = config(args)?;
     let reserve = parse_optional_value(&args.args, "--reserve")?;
     let backingfiles_img = config.backingfiles_image_path();
-    if backingfiles_img.exists() {
+    if backingfiles_img.try_exists()? {
         eprintln!("Error: {} already exists", backingfiles_img.display());
         eprintln!("Run 'teslausb deinit' to remove it first");
         return Ok(1);
@@ -254,6 +254,13 @@ fn cmd_init(args: &GlobalArgs) -> Result<i32> {
     );
     println!("  Cam disk size: {:.1} GiB", cam_size as f64 / GB as f64);
 
+    fs::create_dir_all(&config.backingfiles_path)?;
+    if is_mounted(&config.backingfiles_path)? {
+        return Err(Error::new(format!(
+            "{} is already mounted, refusing to initialize disk images",
+            config.backingfiles_path.display()
+        )));
+    }
     create_backingfiles_image(&backingfiles_img, backingfiles_size)?;
     mount_backingfiles(&backingfiles_img, &config.backingfiles_path)?;
     verify_xfs(&config.backingfiles_path)?;
@@ -646,27 +653,24 @@ fn prompt_reserve(available_space: u64) -> Result<u64> {
     }
 }
 
+fn create_image(path: &Path, size: u64) -> Result<()> {
+    fs::File::create_new(path)
+        .and_then(|image| image.set_len(size))
+        .map_err(|error| Error::new(format!("failed to create {}: {error}", path.display())))
+}
+
 fn create_backingfiles_image(path: &Path, size: u64) -> Result<()> {
     println!("  Creating {:.1} GiB XFS image...", size as f64 / GB as f64);
-    let size_s = size.to_string();
-    CommandRunner.check(
-        "truncate",
-        ["-s", size_s.as_str(), &path.display().to_string()],
-        Some(Duration::from_secs(300)),
-    )?;
+    create_image(path, size)?;
     CommandRunner.check(
         "mkfs.xfs",
-        ["-f", "-m", "reflink=1", &path.display().to_string()],
+        ["-m", "reflink=1", &path.display().to_string()],
         Some(Duration::from_secs(300)),
     )?;
     Ok(())
 }
 
 fn mount_backingfiles(image_path: &Path, mount_path: &Path) -> Result<()> {
-    fs::create_dir_all(mount_path)?;
-    if is_mounted(mount_path)? {
-        return Ok(());
-    }
     CommandRunner.check(
         "mount",
         [
@@ -688,9 +692,11 @@ fn ensure_mounted(config: &Config) -> Result<()> {
             image.display()
         )));
     }
-    mount_backingfiles(&image, &config.backingfiles_path)?;
-    verify_xfs(&config.backingfiles_path)?;
-    Ok(())
+    fs::create_dir_all(&config.backingfiles_path)?;
+    if !is_mounted(&config.backingfiles_path)? {
+        mount_backingfiles(&image, &config.backingfiles_path)?;
+    }
+    verify_xfs(&config.backingfiles_path)
 }
 
 fn verify_xfs(path: &Path) -> Result<()> {
@@ -710,16 +716,7 @@ fn create_cam_disk(cam_disk_path: &Path, cam_size: u64) -> Result<()> {
         "  Creating {:.1} GiB cam disk...",
         cam_size as f64 / GB as f64
     );
-    let cam_size_s = cam_size.to_string();
-    CommandRunner.check(
-        "truncate",
-        [
-            "-s",
-            cam_size_s.as_str(),
-            &cam_disk_path.display().to_string(),
-        ],
-        Some(Duration::from_secs(300)),
-    )?;
+    create_image(cam_disk_path, cam_size)?;
     CommandRunner.check(
         "parted",
         [

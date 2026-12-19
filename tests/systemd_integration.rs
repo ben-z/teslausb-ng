@@ -53,7 +53,6 @@ impl Harness {
         for tool in [
             "blkid",
             "df",
-            "truncate",
             "mkfs.xfs",
             "parted",
             "losetup",

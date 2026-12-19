@@ -193,6 +193,8 @@ sudo teslausb doctor
 ```
 
 `doctor` checks required commands, versions, and GNU `cp` reflink support.
+`doctor --startup` limits these checks to the tools used to mount the disk,
+enable USB, and archive recordings.
 Required minimum versions are rclone 1.50.0, XFS tools 4.9.0, and GNU coreutils
 8.23.0.
 
