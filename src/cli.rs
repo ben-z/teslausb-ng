@@ -59,6 +59,7 @@ fn run(argv: Vec<String>) -> Result<i32> {
         "doctor" => cmd_doctor(&parsed),
         "config" => cmd_config_install(&parsed),
         "wifi-priorities" => cmd_wifi_priorities(&parsed),
+        "wifi-scan" => cmd_wifi_scan(&parsed),
         "help" | "--help" | "-h" => {
             print_help();
             Ok(0)
@@ -117,6 +118,7 @@ fn validate_args(args: &GlobalArgs) -> Result<()> {
         "clean" => (&["--dry-run"], &[], &args.args),
         "doctor" => (&["--startup"], &[], &args.args),
         "wifi-priorities" => (&[], &["--supplicant-config"], &args.args),
+        "wifi-scan" => (&[], &["--interface"], &args.args),
         "config" => (
             &[],
             &["--base", "--private", "--output"],
@@ -182,6 +184,17 @@ fn cmd_wifi_priorities(args: &GlobalArgs) -> Result<i32> {
     let count = crate::wifi::apply_priorities(&path, &config.archive.network)?;
     println!("Wi-Fi priorities configured for {count} saved networks");
     Ok(0)
+}
+
+fn cmd_wifi_scan(args: &GlobalArgs) -> Result<i32> {
+    let interface = parse_optional_value(&args.args, "--interface")?
+        .filter(|name| !name.is_empty() && !name.chars().any(char::is_whitespace))
+        .ok_or_else(|| Error::new("wifi-scan requires --interface NAME"))?;
+    loop {
+        let network = config(args)?.archive.network;
+        crate::network::NetworkPolicy::new(&network).scan_if_paused(&interface)?;
+        std::thread::sleep(network.wifi_paused_scan_interval);
+    }
 }
 
 fn create_archive_manager(config: &Config) -> Result<ArchiveManager<RealFileSystem>> {
@@ -929,7 +942,8 @@ Commands:\n\
   service <install|uninstall|status>\n\
   doctor [--startup]         Check external dependencies\n\
   config install --base PATH --private PATH --output PATH\n\
-  wifi-priorities --supplicant-config PATH\n"
+  wifi-priorities --supplicant-config PATH\n\
+  wifi-scan --interface NAME  Periodically scan for Wi-Fi while uploads are paused\n"
     );
 }
 

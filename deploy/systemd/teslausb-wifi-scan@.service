@@ -1,0 +1,11 @@
+[Unit]
+Description=Look for preferred Wi-Fi while uploads are paused on %i
+BindsTo=netplan-wpa-%i.service
+After=netplan-wpa-%i.service
+PartOf=netplan-wpa-%i.service
+
+[Service]
+Type=exec
+ExecStart=/usr/local/bin/teslausb --config /etc/teslausb.conf wifi-scan --interface %i
+Restart=on-failure
+RestartSec=10s
